@@ -14,34 +14,40 @@ launch for the robot with its Livox MID-360 and RealSense D435i.**
 ![C++](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
 ![Arch](https://img.shields.io/badge/arch-aarch64%20%7C%20x86__64-555555)
 ![Robot](https://img.shields.io/badge/robot-ZSBot%20Genisom%20L1W-1F9E93)
-[![Pashupati](https://img.shields.io/badge/runs-Pashupati-4FD1C5)](https://github.com/DarmawanRobotics/Pashupati)
+[![Dharma](https://img.shields.io/badge/runs-Dharma-4FD1C5)](https://github.com/DarmawanRobotics/Dharma)
+[![Driver contract](https://img.shields.io/badge/Dharma%20driver%20contract-v1-4FD1C5)](#dharma-driver-contract-v1)
 [![License](https://img.shields.io/badge/license-Apache%202.0-blue)](LICENSE)
 
 [Features](#features) · [System](#system) · [Install](#install) · [Usage](#usage) ·
-[Interfaces](#interfaces) · [Pashupati](#pashupati) · [Develop](#develop)
+[Interfaces](#interfaces) · [Driver contract](#dharma-driver-contract-v1) · [Dharma](#dharma) ·
+[Develop](#develop)
 
 </div>
 
 ---
 
-Use it as a git submodule, or a clone, inside your own workspace. The packages follow a
-robot-agnostic interface contract: an application stack such as
-[Pashupati](https://github.com/DarmawanRobotics/Pashupati) drives the L1W exactly as it drives any
-other robot dog, through `cmd_vel`, `odom` and one Trigger service per robot command.
+Use it as a git submodule, or a clone, inside your own workspace. The driver follows the
+[Dharma driver contract v1](#dharma-driver-contract-v1): the
+[Dharma](https://github.com/DarmawanRobotics/Dharma) stack drives the L1W exactly as it drives any
+other robot, through `cmd_vel`, `odom`, `battery`, `diagnostics` and one Trigger service per
+robot command.
 
 ## Features
 
 **Driver** (`l1w_driver`)
 - Talks to the robot's motion computer over UDP through the zsibot SDK (`genisom_L1_sdk`), as
   `ROLE_SDK`. Prebuilt SDK libraries for aarch64 (the Jetson) and x86_64.
-- Turns `cmd_vel` into joystick values on the channels the L1W really uses, scaled by
-  `stick_max_*`. Without a new command for `cmd_timeout` the sticks go back to zero.
-- Publishes IMU, odometry and joint states at 50 Hz, motor temperatures, and battery and
-  diagnostics at 1 Hz.
+- Turns `cmd_vel` into joystick values on the channels the L1W really uses: clamped to
+  `max_vx`, `max_vy`, `max_wz`, then scaled by `stick_max_*`. Without a new command for
+  `cmd_timeout` the sticks go back to zero.
+- Publishes IMU, odometry (with covariances, no TF unless `publish_tf`) and joint states at
+  50 Hz, motor temperatures, and battery and diagnostics at 1 Hz.
 - Every robot command is its own `std_srvs/Trigger` service: stand up, sit down, gaits, speed
   gears, emergency stop, control right.
 - Takes motion control from the vendor remote when it connects. The remote can take it back at
-  any time, and `sdk_control_right` returns it to the driver.
+  any time, and `control_right` returns it to the driver.
+- Starts without the robot and waits for it; no state for `state_timeout` (1 s) counts as a lost
+  link: zero command, diagnostics ERROR, control requested again when the robot is back.
 
 **Description** (`l1w_description`)
 - xacro URDF from the SolidWorks export: 16 joints (abad, hip, knee, wheel per leg) with meshes.
@@ -115,7 +121,7 @@ ros2 launch l1w_description display.launch.py
 ros2 run l1w_description check_frames.py --out /tmp/l1w_frames.png
 ```
 
-Try it in an open area, with the vendor remote in reach:
+Try it in an open area, with the hardware e-stop in reach:
 
 ```bash
 ros2 service call /l1w/stand_up std_srvs/srv/Trigger
@@ -151,12 +157,12 @@ Relative to the namespace (default `l1w`).
 |---|---|---|
 | `cmd_vel` (sub) | `geometry_msgs/Twist` | scaled to joystick values; zero after `cmd_timeout` |
 | `imu`, `imu/rpy` | `sensor_msgs/Imu`, `geometry_msgs/Vector3Stamped` | 50 Hz |
-| `odom`, `odom/world_velocity` | `nav_msgs/Odometry`, `geometry_msgs/Vector3Stamped` | SDK odometry, no TF |
+| `odom`, `odom/world_velocity` | `nav_msgs/Odometry`, `geometry_msgs/Vector3Stamped` | SDK odometry with covariances; TF only with `publish_tf` |
 | `joint_states` | `sensor_msgs/JointState` | 16 joints, names match the URDF |
 | `motor_temperature` | `std_msgs/Float32MultiArray` | 16 motors |
-| `battery` | `sensor_msgs/BatteryState` | 1 Hz |
-| `diagnostics` | `diagnostic_msgs/DiagnosticArray` | modes, versions, faults, Wi-Fi |
-| `<command>` (srv) | `std_srvs/Trigger` | `stand_up`, `sit_down`, `move_mode`, `balance_stand_mode`, `lock_mode`, `emergency_stop`, `slow_speed`, `normal_speed`, `fast_speed`, `crawl_forward`, `climbing_high_platform`, `hand_stand`, `unload_squat`, `enter_lab_mode`, `exit_lab_mode`, `enter_entertainment_mode`, `exit_entertainment_mode`, `*_control_right` |
+| `battery` | `sensor_msgs/BatteryState` | 1 Hz, `percentage` 0..1 |
+| `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `<ns>/driver`: the contract keys, then modes, versions, speed, Wi-Fi |
+| `<command>` (srv) | `std_srvs/Trigger` | `stand_up`, `sit_down`, `move_mode`, `balance_stand_mode`, `lock_mode`, `emergency_stop`, `slow_speed`, `normal_speed`, `fast_speed`, `crawl_forward`, `climbing_high_platform`, `hand_stand`, `unload_squat`, `enter_lab_mode`, `exit_lab_mode`, `enter_entertainment_mode`, `exit_entertainment_mode`, `control_right`, `*_control_right` |
 | `set_wifi` (srv) | `l1w_driver/srv/SetWifi` | the result shows in `diagnostics` |
 
 </details>
@@ -168,13 +174,17 @@ Relative to the namespace (default `l1w`).
 |---|---|---|
 | `robot_ip` | `192.168.234.1` | motion computer |
 | `send_port`, `recv_port` | `8081`, `8080` | SDK ports: commands to the robot, state from it |
+| `max_vx`, `max_vy`, `max_wz` | `1.0`, `0.5`, `1.5` | m/s and rad/s, the driver's clamp of `cmd_vel` |
 | `stick_max_vx`, `stick_max_vy`, `stick_max_wz` | `1.0`, `0.5`, `1.5` | m/s and rad/s that map to a full stick |
 | `stick_yaw_axis`, `stick_lateral_axis` | `2`, `1` | joystick channels of turning and strafing (the SDK documentation has them the other way round) |
 | `stick_invert_yaw`, `stick_invert_lateral` | `false` | true when the robot turns or strafes the wrong way |
 | `cmd_timeout` | `0.5` | s without `cmd_vel` before the sticks return to zero |
+| `state_timeout` | `1.0` | s without new robot state before the link counts as lost |
 | `auto_control_right` | `true` | request SDK control on connect until the robot confirms it |
 | `control_right_retry` | `1.0` | s between those requests |
 | `odom_frame`, `base_frame` | `odom`, `base_link` | frames of the odometry message |
+| `imu_frame` | `base_link` | frame of `imu` (the SDK's IMU reports in the body frame) |
+| `publish_tf` | `false` | broadcast `odom_frame` → `base_frame` from the SDK odometry |
 | `control_frequency` | `50` | Hz, joystick updates to the robot |
 | `fast_state_rate`, `slow_state_rate` | `50`, `1` | Hz: IMU, odometry and joints; battery and diagnostics |
 | `joint_names` | 16 names | SDK order [LF, RF, LR, RR] × [abad, hip, knee, foot], as in the URDF |
@@ -184,73 +194,67 @@ Relative to the namespace (default `l1w`).
 **Control right.** The driver runs as `ROLE_SDK`. The robot streams its state to any client, but
 ignores commands and `cmd_vel` until it reports `function_mode=sdk` (see `diagnostics`). With
 `auto_control_right` the driver requests control on connect and retries until the robot confirms,
-then stops asking, so the vendor remote can still take over. `sdk_control_right` takes control
-back. Commands other than `emergency_stop` and `*_control_right` are refused while the driver
-does not hold control.
+then stops asking, so the vendor remote can still take over. `control_right` (or its older name
+`sdk_control_right`) takes control back. Commands other than `emergency_stop` and
+`*control_right` are refused while the driver does not hold control.
 
 The SDK accepts one control connection only: never run two nodes that create a `ZsibotExecutor`.
-Until the motion computer answers, the driver waits at start and the SDK logs
-`model is empty, please wait..`; its topics and services appear once the robot is there.
+Until the motion computer answers, the SDK logs `model is empty, please wait..`; the driver's
+services and `diagnostics` (connected false) are there already, the state topics start once the
+robot is.
 
-## Pashupati
+## Dharma driver contract v1
 
-Clone into `src/xtras/robots/` of [Pashupati](https://github.com/DarmawanRobotics/Pashupati),
-then set in `/etc/pashupati/pashupati.env`:
+`l1w_driver_node` gives the [Dharma](https://github.com/DarmawanRobotics/Dharma) stack the
+interface of its driver contract v1, relative to the namespace (`robot.driver.namespace`, `l1w`):
+
+| Name | Type | |
+|---|---|---|
+| `cmd_vel` (sub) | `geometry_msgs/Twist` | body frame; clamped to `max_vx`, `max_vy`, `max_wz`; zero after `cmd_timeout` (0.5 s); ignored while the driver does not hold control |
+| `odom` | `nav_msgs/Odometry` | `odom` → `base_link`, body-frame twist, covariances set, 50 Hz; no TF unless `publish_tf: true` |
+| `imu` | `sensor_msgs/Imu` | 50 Hz |
+| `battery` | `sensor_msgs/BatteryState` | 1 Hz; `percentage` 0..1 (NaN unknown), `voltage`, `current`, `power_supply_status`, `present` |
+| `joint_states` | `sensor_msgs/JointState` | 16 joints, names match the URDF |
+| `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz; status `<ns>/driver` with `connected`, `control`, `mode`, `faults`, `model`, `firmware`; ERROR on a lost link or an active fault, WARN while control is not held |
+| `stand_up`, `sit_down` (srv) | `std_srvs/Trigger` | stand ready for `cmd_vel`; lie down |
+| `emergency_stop` (srv) | `std_srvs/Trigger` | soft stop; accepted without control |
+| `control_right` (srv) | `std_srvs/Trigger` | take motion control from the vendor remote |
+| others (srv) | `std_srvs/Trigger` | robot-specific: gaits, speed gears, `sdk_control_right` (alias of `control_right`), `remote_control_right`, ... |
+
+Every service answers `success: false` with the reason (no link, no control). The driver starts
+without the robot and waits for it; with no state for 1 s it commands zero, reports ERROR and
+reconnects by itself; on SIGINT or SIGTERM it sends zero and exits within 2 s. The L1W has no
+auto-charge, so there is no `charge_state`, `dock` or `undock`.
+
+## Dharma
+
+The robot runs [Dharma](https://github.com/DarmawanRobotics/Dharma), built at a release tag, with
+the config folder `dharma_robots/l1w` (footprint, limits, frames, the driver namespace `l1w`, the
+Livox MID-360 and the odometry):
 
 ```bash
-ROBOT_BRINGUP=l1w_bringup
-ROBOT_NS=l1w
-ROBOT_IP=192.168.234.1
-ROBOT_SETUP=/home/robot/dev/Pashupati/src/xtras/robots/l1w_ros2/script/setup.sh
-# the vendor autostart runs its own Livox driver and motion stack; quoted, it has spaces
-ROBOT_PRESTART="/usr/local/bin/robot-launch stop driver-livox forward"
+ros2 launch dharma_bringup robot.launch.py config:=<folder>   # e.g. ~/dharma_robots/l1w
 ```
 
-and the robot part of `/etc/pashupati/site.yaml`:
+This workspace (the driver, the URDF, the Livox and RealSense drivers) builds on its own, next to
+Dharma. Start `l1w_bringup` yourself, or let Dharma start it: `robot_driver:=l1w_bringup` (or
+`ROBOT_DRIVER=l1w_bringup`) runs its `bringup.launch.py` with the folder's namespace.
 
-```yaml
-control_mux_node:
-  ros__parameters:
-    field.front: 0.40
-    field.rear: 0.40
-    field.half_width: 0.28
-    field.max_decel: 0.6          # measure on the site's floor
-    field.reaction_time: 0.25
-    max_vx: 1.0
-    max_vy: 0.5
-    max_wz: 1.5
-
-path_follower_node:
-  ros__parameters:
-    holonomic: true
-
-lidar_sector_node:
-  ros__parameters:
-    self_filter_x_min: -0.40
-    self_filter_x_max: 0.40
-    self_filter_y_min: -0.28
-    self_filter_y_max: 0.28
-
-teleop_udp_node:
-  ros__parameters:
-    token: "<secret>"             # the same in the handheld app
-    # the handheld's action menu, in this order
-    robot_commands: [stand_up, sit_down, balance_stand_mode, move_mode, lock_mode, slow_speed,
-                     normal_speed, fast_speed, sdk_control_right, emergency_stop]
-```
-
-- `script/setup.sh install robot` (Pashupati) runs this repository's `script/setup.sh` to install
-  the SDK.
-- The vendor stack talks `rmw_zenoh` on its own domain; Pashupati stays on `rmw_fastrtps_cpp`,
-  domain 0. In a shell, `source ~/dev/Pashupati/script/env.sh` before any `ros2` command.
-- The vendor remote can take control back at any time; **Take control** in the handheld's action
-  menu (`sdk_control_right`) hands it to the SDK again.
+- For boot, `scripts/setup.sh install service` (in Dharma) installs `dharma.service`. Point
+  `VENDOR_SETUP` at this workspace's `install/setup.bash`, written as an absolute path:
+  `DHARMA_ROBOT_CONFIG=~/dharma_robots/l1w VENDOR_SETUP=~/l1w_ws/install/setup.bash scripts/setup.sh install service`.
+- DharmaController talks to `dharma_bridge` on the robot. The vendor remote is not needed; keep
+  a hardware e-stop. Its action menu lists the folder's `teleop_udp_node.robot_commands`, e.g.
+  `[stand_up, sit_down, balance_stand_mode, move_mode, lock_mode, slow_speed, normal_speed,
+  fast_speed, control_right, emergency_stop]`.
+- The vendor remote can still take control back; **Take control** in DharmaController's action
+  menu (`control_right`) hands it to the driver again.
+- The vendor autostart runs its own Livox driver and motion stack: stop them before Dharma
+  (`/usr/local/bin/robot-launch stop driver-livox forward`). The vendor stack talks `rmw_zenoh`
+  on its own domain, apart from the driver and Dharma.
 - The RealSense runs through librealsense's libusb backend: the kernel `uvcvideo` module must not
-  bind it as well (Pashupati's `script/setup.sh install realsense` blacklists it on the Jetson).
-- Operating and tuning the robot with Pashupati: the
-  [User Manual](https://github.com/DarmawanRobotics/Pashupati/blob/main/docs/Pashupati-User-Manual.pdf)
-  and the [Tuning Guide](https://github.com/DarmawanRobotics/Pashupati/blob/main/docs/Pashupati-Tuning-Guide.pdf)
-  (body size, braking, stick channels and speed scaling of the L1W).
+  bind it as well: blacklist `uvcvideo` on the Jetson.
+- `scripts/check_driver.py --namespace l1w` (in Dharma) checks the contract on the running robot.
 
 ## Develop
 
@@ -261,7 +265,10 @@ CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request:
   xmllint);
 - expands the URDF with several argument sets and checks it with `check_urdf`, and parses every
   launch file;
-- starts the driver with its parameter file (without a robot it then waits for one);
+- runs the unit tests of the driver's contract logic (gtest: clamp and stick mapping,
+  diagnostics levels, link watchdog, battery, odometry covariances);
+- starts the driver without a robot: it must publish diagnostics (`l1w/driver`, connected
+  false), offer `control_right`, and stop within 2 s of SIGINT;
 - runs shellcheck on `script/`, flake8 on every Python file, and parses the XML, YAML and JSON
   files.
 
