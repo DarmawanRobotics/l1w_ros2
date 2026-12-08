@@ -81,7 +81,15 @@ public:
     sticks_.max.wz = declare_parameter<double>("max_wz", sticks_.full_scale.wz);
     setup_stick_axes();
     cmd_timeout_ = declare_parameter<double>("cmd_timeout", 0.5);
-    state_timeout_ = declare_parameter<double>("state_timeout", 1.0);
+    // no packet from the robot for this long -> link lost; the SDK cannot tell sooner than 5 s
+    state_timeout_ = declare_parameter<double>("state_timeout", kSdkLinkTimeout);
+    if (state_timeout_ < kSdkLinkTimeout) {
+      RCLCPP_WARN(
+        get_logger(), "state_timeout %.1f s: the zsibot SDK reports a lost link after %.1f s "
+        "without a packet, so the link counts as lost after %.1f s", state_timeout_,
+        kSdkLinkTimeout, effective_link_timeout(state_timeout_));
+    }
+
     auto_control_right_ = declare_parameter<bool>("auto_control_right", true);
     control_retry_s_ = declare_parameter<double>("control_right_retry", 1.0);
 
@@ -361,19 +369,14 @@ private:
     return exec_->GetFunctionMode() == zsibot::FunctionMode::FM_SDK;
   }
 
-  /// Watch the robot's state: the link is up while the SDK is connected and new state arrived
-  /// within state_timeout. On loss: drop the command, ask for control again after it.
+  /// Watch the link: up while the SDK's IsConnected() (a packet within 5 s) holds, lost after
+  /// effective_link_timeout(state_timeout). On loss: drop the command, ask for control again
+  /// once the robot is back.
   bool update_link()
   {
     const double now = steady_seconds();
-    const bool connected = exec_->IsConnected();
-    if (connected) {
-      const auto q = exec_->GetQuaternion();
-      const auto g = exec_->GetBodyGyro();
-      const auto a = exec_->GetBodyAcc();
-      watchdog_.observe({q[0], q[1], q[2], q[3], g[0], g[1], g[2], a[0], a[1], a[2]}, now);
-    }
-    const bool ok = connected && watchdog_.fresh(now, state_timeout_);
+    link_.observe(exec_->IsConnected(), now);
+    const bool ok = link_.up(now, state_timeout_);
     if (ok != link_ok_.load(std::memory_order_relaxed)) {
       if (ok) {
         RCLCPP_INFO(
@@ -381,8 +384,8 @@ private:
           function_mode_name(exec_->GetFunctionMode()));
       } else {
         RCLCPP_ERROR(
-          get_logger(), "no state from the robot for %.1f s: commanding zero, reconnecting",
-          state_timeout_);
+          get_logger(), "no packet from the robot for %.1f s: commanding zero, reconnecting",
+          effective_link_timeout(state_timeout_));
         {
           std::lock_guard<std::mutex> lk(cmd_mtx_);
           have_cmd_ = false;
@@ -686,8 +689,8 @@ private:
   std::shared_ptr<zsibot::ZsibotExecutor> exec_;
   std::atomic<bool> sdk_ready_{false};
   std::atomic<bool> link_ok_{false};
-  StateWatchdog watchdog_;
-  double state_timeout_{1.0};
+  LinkMonitor link_;
+  double state_timeout_{kSdkLinkTimeout};
   std::string diag_name_;
 
   std::string odom_frame_;

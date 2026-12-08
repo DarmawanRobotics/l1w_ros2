@@ -83,32 +83,41 @@ inline std::string diagnostic_name(const std::string & ns)
   return n.empty() ? "driver" : n + "/driver";
 }
 
-/// Tells whether the robot still sends state. The SDK gives no packet time (and its own
-/// IsConnected() waits 5 s), so the IMU sample stands for one: a live IMU never repeats exactly.
-class StateWatchdog
+/// The zsibot SDK's IsConnected() is true while a packet of any type arrived from the robot
+/// within 5 s: a hard-coded timeout in libzsibot, measured from the last received packet. The SDK
+/// exposes no finer liveness signal (no receive time, sequence or callback).
+constexpr double kSdkLinkTimeout = 5.0;
+
+/// Seconds without a packet before the link counts as lost: state_timeout, at least the SDK's.
+inline double effective_link_timeout(double state_timeout_s)
+{
+  return std::max(state_timeout_s, kSdkLinkTimeout);
+}
+
+/// The link to the robot from the SDK's IsConnected(): lost once no packet arrived for
+/// effective_link_timeout(state_timeout).
+class LinkMonitor
 {
 public:
-  using Sample = std::array<float, 10>;  ///< quaternion, gyro, accelerometer
-
-  /// Record the latest sample seen at `now_s` (seconds).
-  void observe(const Sample & sample, double now_s)
+  /// Record IsConnected() at `now_s` (seconds).
+  void observe(bool connected, double now_s)
   {
-    if (!seen_ || sample != last_) {
-      last_ = sample;
-      last_change_s_ = now_s;
+    if (connected) {
+      last_connected_s_ = now_s;
       seen_ = true;
     }
   }
 
-  /// True when a new sample arrived within `timeout_s` before `now_s`.
-  bool fresh(double now_s, double timeout_s) const
+  /// True while the link is up at `now_s`. IsConnected() turns false kSdkLinkTimeout after the
+  /// last packet; a longer state_timeout waits the rest on top of that.
+  bool up(double now_s, double state_timeout_s) const
   {
-    return seen_ && (now_s - last_change_s_) < timeout_s;
+    const double extra = std::max(0.0, state_timeout_s - kSdkLinkTimeout);
+    return seen_ && (now_s - last_connected_s_) <= extra;
   }
 
 private:
-  Sample last_{};
-  double last_change_s_{0.0};
+  double last_connected_s_{0.0};
   bool seen_{false};
 };
 

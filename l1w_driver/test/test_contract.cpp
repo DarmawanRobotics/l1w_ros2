@@ -108,33 +108,42 @@ TEST(Diagnostics, StatusName)
   EXPECT_EQ(l1w_driver::diagnostic_name(""), "driver");
 }
 
-TEST(StateWatchdog, StaleWithoutSamples)
+TEST(LinkMonitor, DownBeforeTheFirstPacket)
 {
-  l1w_driver::StateWatchdog w;
-  EXPECT_FALSE(w.fresh(0.0, 1.0));
+  l1w_driver::LinkMonitor m;
+  m.observe(false, 0.0);
+  EXPECT_FALSE(m.up(0.0, 5.0));
 }
 
-TEST(StateWatchdog, FreshWhileSamplesChange)
+TEST(LinkMonitor, FollowsIsConnectedAtTheSdkTimeout)
 {
-  l1w_driver::StateWatchdog w;
-  l1w_driver::StateWatchdog::Sample s{};
-  w.observe(s, 0.0);
-  EXPECT_TRUE(w.fresh(0.5, 1.0));
-  s[4] = 0.01F;
-  w.observe(s, 0.9);
-  EXPECT_TRUE(w.fresh(1.5, 1.0));
+  l1w_driver::LinkMonitor m;
+  m.observe(true, 10.0);
+  EXPECT_TRUE(m.up(10.0, 5.0));
+  m.observe(false, 10.02);  // IsConnected() false: 5 s without a packet already
+  EXPECT_FALSE(m.up(10.02, 5.0));
+  m.observe(true, 20.0);  // the robot is back
+  EXPECT_TRUE(m.up(20.0, 5.0));
 }
 
-TEST(StateWatchdog, StaleWhenTheSampleRepeats)
+TEST(LinkMonitor, ShorterStateTimeoutCannotBeatTheSdk)
 {
-  l1w_driver::StateWatchdog w;
-  const l1w_driver::StateWatchdog::Sample s{1.0F};
-  w.observe(s, 0.0);
-  w.observe(s, 0.5);
-  w.observe(s, 0.99);
-  EXPECT_TRUE(w.fresh(0.99, 1.0));
-  w.observe(s, 1.0);
-  EXPECT_FALSE(w.fresh(1.0, 1.0));
+  l1w_driver::LinkMonitor m;
+  m.observe(true, 0.0);
+  m.observe(true, 3.0);  // IsConnected() stays true for 5 s after a packet
+  EXPECT_TRUE(m.up(3.0, 1.0));
+  EXPECT_DOUBLE_EQ(l1w_driver::effective_link_timeout(1.0), 5.0);
+}
+
+TEST(LinkMonitor, LongerStateTimeoutWaitsTheRest)
+{
+  l1w_driver::LinkMonitor m;
+  m.observe(true, 0.0);  // IsConnected() turns false at 0.02: last packet at about -4.98
+  m.observe(false, 0.02);
+  EXPECT_TRUE(m.up(0.02, 8.0));
+  EXPECT_TRUE(m.up(2.9, 8.0));
+  EXPECT_FALSE(m.up(3.1, 8.0));
+  EXPECT_DOUBLE_EQ(l1w_driver::effective_link_timeout(8.0), 8.0);
 }
 
 TEST(Battery, FractionFromPercent)
