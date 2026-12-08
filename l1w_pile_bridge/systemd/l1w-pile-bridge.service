@@ -1,0 +1,22 @@
+# The L1W charging pile bridge on the motion computer (RK3588S).
+#   sudo install -m 644 l1w-pile-bridge.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now l1w-pile-bridge
+# Root: the pile SDK stops arc_platform's use of /dev/ttyUSB0 (robot-launch) and drives GPIO 63.
+# Set the Jetson's address in DRIVER_IP (here or in /etc/default/l1w-pile-bridge).
+[Unit]
+Description=L1W charging pile bridge (UDP JSON to l1w_driver)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=DRIVER_IP=192.168.234.234
+Environment=COMMAND_PORT=8090
+Environment=STATE_PORT=8091
+EnvironmentFile=-/etc/default/l1w-pile-bridge
+ExecStart=/usr/local/bin/l1w_pile_bridge --driver-ip ${DRIVER_IP} --command-port ${COMMAND_PORT} --state-port ${STATE_PORT}
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
