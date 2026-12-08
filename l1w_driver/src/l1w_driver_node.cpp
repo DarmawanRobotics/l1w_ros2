@@ -1,11 +1,20 @@
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,12 +31,14 @@
 #include "sensor_msgs/msg/imu.hpp"
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/float32_multi_array.hpp"
+#include "std_msgs/msg/string.hpp"
 #include "std_srvs/srv/trigger.hpp"
 #include "tf2_ros/transform_broadcaster.hpp"
 
 #include "l1w_driver/command_map.hpp"
 #include "l1w_driver/contract.hpp"
 #include "l1w_driver/srv/set_wifi.hpp"
+#include "l1w_pile_bridge/protocol.hpp"
 #include "zsibot_sdk/zsibot_api.h"  // never `using namespace zsibot`: float32_t clashes on aarch64
 
 namespace l1w_driver
@@ -93,6 +104,16 @@ public:
     // the SDK reports no charger state over UDP: charging is read from the battery current
     charging_sign_ = declare_parameter<int>("charging_current_sign", 1) < 0 ? -1 : 1;
     charging_threshold_ = declare_parameter<double>("charging_current_threshold", 0.2);
+    // the charging pile through l1w_pile_bridge on the motion computer: charge_state, dock, undock
+    pile_enabled_ = declare_parameter<bool>("charge_pile_bridge", false);
+    pile_ip_ = declare_parameter<std::string>("pile_bridge_ip", "192.168.234.1");
+    pile_command_port_ = declare_parameter<int>("pile_command_port", 8090);
+    pile_state_port_ = declare_parameter<int>("pile_state_port", 8091);
+    pile_timeout_ = declare_parameter<double>("pile_timeout", 2.0);
+    lie_down_timeout_ = declare_parameter<double>("lie_down_timeout", 10.0);
+    dock_timeout_ = declare_parameter<double>("dock_timeout", 60.0);
+    undock_settle_ = declare_parameter<double>("undock_settle", 3.0);
+    undock_timeout_ = declare_parameter<double>("undock_timeout", 15.0);
     auto_control_right_ = declare_parameter<bool>("auto_control_right", true);
     control_retry_s_ = declare_parameter<double>("control_right_retry", 1.0);
 
@@ -122,6 +143,9 @@ public:
     setup_cmd_vel();
     setup_command_services();
     setup_wifi_service();
+    if (pile_enabled_) {
+      setup_pile();
+    }
 
     control_timer_ = make_timer(control_rate, [this] {control_loop();});
     fast_timer_ = make_timer(fast_rate, [this] {publish_fast();});
@@ -137,6 +161,9 @@ public:
   ~L1wDriverNode() override
   {
     shutdown_sdk();
+    if (pile_sock_ >= 0) {
+      close(pile_sock_);
+    }
   }
 
 private:
@@ -446,6 +473,187 @@ private:
     }
   }
 
+  /// Open the pile bridge socket, publish charge_state and offer dock, undock, pile_returning.
+  /// The contract has dock and undock only where charge_state exists: only with the bridge.
+  void setup_pile()
+  {
+    pile_sock_ = socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_ANY);
+    local.sin_port = htons(static_cast<uint16_t>(pile_state_port_));
+    pile_addr_.sin_family = AF_INET;
+    pile_addr_.sin_port = htons(static_cast<uint16_t>(pile_command_port_));
+    if (pile_sock_ < 0 ||
+      bind(pile_sock_, reinterpret_cast<sockaddr *>(&local), sizeof(local)) < 0 ||
+      fcntl(pile_sock_, F_SETFL, O_NONBLOCK) < 0 ||
+      inet_pton(AF_INET, pile_ip_.c_str(), &pile_addr_.sin_addr) != 1)
+    {
+      RCLCPP_ERROR(
+        get_logger(), "charge pile bridge: cannot use :%d or bridge ip %s (%s)",
+        static_cast<int>(pile_state_port_), pile_ip_.c_str(), std::strerror(errno));
+    }
+    charge_state_pub_ = create_publisher<std_msgs::msg::String>(
+      "charge_state", rclcpp::QoS(1).transient_local().reliable());
+    const auto add = [this](const std::string & name, std::function<bool(std::string &)> fn) {
+        pile_srvs_.push_back(
+          create_service<Trigger>(
+            name,
+            [fn](const Trigger::Request::SharedPtr, Trigger::Response::SharedPtr res) {
+              res->success = fn(res->message);
+            },
+            rmw_qos_profile_services_default, main_group_));
+      };
+    add("dock", [this](std::string & msg) {return dock(msg);});
+    add("undock", [this](std::string & msg) {return undock(msg);});
+    add("pile_returning", [this](std::string & msg) {return pile_returning(msg);});
+    pile_timer_ = make_timer(20.0, [this] {pile_loop();});
+    publish_charge_state("error");  // until the bridge reports
+    RCLCPP_INFO(
+      get_logger(), "charge pile bridge %s:%d, state on :%d", pile_ip_.c_str(),
+      static_cast<int>(pile_command_port_), static_cast<int>(pile_state_port_));
+  }
+
+  /// True while the bridge reported within pile_timeout and the pile's link is up.
+  bool pile_up() const
+  {
+    return have_pile_state_ && pile_state_.connected &&
+           steady_seconds() - pile_state_s_ < pile_timeout_;
+  }
+
+  /// Ask the bridge to repeat `state` to the pile (resent until the bridge reports it).
+  void set_dog_state(l1w_pile_bridge::DogState state)
+  {
+    dog_state_ = state;
+    send_dog_state();
+  }
+
+  void send_dog_state()
+  {
+    if (!dog_state_ || pile_sock_ < 0) {
+      return;
+    }
+    const auto text = l1w_pile_bridge::encode_command({*dog_state_, ++pile_cmd_id_});
+    sendto(
+      pile_sock_, text.data(), text.size(), 0, reinterpret_cast<sockaddr *>(&pile_addr_),
+      sizeof(pile_addr_));
+    dog_state_sent_s_ = steady_seconds();
+  }
+
+  /// dock: on the pad (Dharma's docking calls it as its charge hook), sit down; once down,
+  /// tell the pile lying_down, which then checks the contacts and charges.
+  bool dock(std::string & msg)
+  {
+    if (!pile_up()) {
+      msg = "rejected: no charge pile bridge or pile";
+      return false;
+    }
+    if (!send_command("sit_down", msg)) {
+      return false;  // refused at once (no link, no control): charge_state unchanged
+    }
+    tracker_.dock(steady_seconds());
+    lie_down_pending_ = true;
+    lie_down_since_s_ = steady_seconds();
+    msg = "sitting down; lying_down goes to the pile once the dog is down";
+    RCLCPP_INFO(get_logger(), "dock: %s", msg.c_str());
+    return true;
+  }
+
+  /// undock: tell the pile unknown (its power goes off), then stand up.
+  bool undock(std::string & msg)
+  {
+    lie_down_pending_ = false;
+    if (pile_up()) {
+      set_dog_state(l1w_pile_bridge::DogState::kUnknown);
+    } else {
+      RCLCPP_WARN(get_logger(), "undock: no pile bridge, the pile is not told");
+    }
+    tracker_.undock(steady_seconds());
+    if (!send_command("stand_up", msg)) {
+      msg = "pile told unknown, but stand_up " + msg;
+      return false;
+    }
+    msg = "pile told unknown, standing up";
+    RCLCPP_INFO(get_logger(), "undock: %s", msg.c_str());
+    return true;
+  }
+
+  /// pile_returning: the pile lights its tag and keeps its power off (before a docking run).
+  bool pile_returning(std::string & msg)
+  {
+    if (!pile_up()) {
+      msg = "rejected: no charge pile bridge or pile";
+      return false;
+    }
+    set_dog_state(l1w_pile_bridge::DogState::kReturning);
+    msg = "pile told returning";
+    return true;
+  }
+
+  /// Read the bridge, send lying_down once the dog is down, resend the dog state until the
+  /// bridge reports it, and publish charge_state on a change.
+  void pile_loop()
+  {
+    const double now = steady_seconds();
+    char buf[1024];
+    sockaddr_in src{};
+    socklen_t len = sizeof(src);
+    ssize_t n = 0;
+    while (pile_sock_ >= 0 &&
+      (n = recvfrom(
+        pile_sock_, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&src), &len)) > 0)
+    {
+      len = sizeof(src);
+      if (src.sin_addr.s_addr != pile_addr_.sin_addr.s_addr) {
+        continue;
+      }
+      const std::string text(buf, static_cast<std::size_t>(n));
+      if (const auto state = l1w_pile_bridge::decode_state(text)) {
+        pile_state_ = *state;
+        pile_state_s_ = now;
+        have_pile_state_ = true;
+      } else if (const auto ack = l1w_pile_bridge::decode_ack(text)) {
+        if (!ack->ok) {
+          RCLCPP_WARN(get_logger(), "pile bridge refused a command: %s", ack->error.c_str());
+        }
+      }
+    }
+    if (lie_down_pending_) {
+      if (link_ok() && exec_->GetControlMode() == zsibot::ControlMode::CM_SIT_DOWN) {
+        lie_down_pending_ = false;
+        set_dog_state(l1w_pile_bridge::DogState::kLyingDown);
+        RCLCPP_INFO(get_logger(), "dock: the dog is down, pile told lying_down");
+      } else if (now - lie_down_since_s_ > lie_down_timeout_) {
+        lie_down_pending_ = false;
+        tracker_.fail(now);
+        RCLCPP_ERROR(
+          get_logger(), "dock: the dog did not sit down within %.0f s", lie_down_timeout_);
+      }
+    }
+    if (dog_state_ && have_pile_state_ && pile_state_.dog_state != dog_state_ &&
+      now - dog_state_sent_s_ > 0.5)
+    {
+      send_dog_state();
+    }
+    const bool bridge_up = have_pile_state_ && now - pile_state_s_ < pile_timeout_;
+    publish_charge_state(
+      tracker_.update(
+        {bridge_up, pile_state_.connected, pile_state_.charging}, now, dock_timeout_,
+        undock_settle_, undock_timeout_));
+  }
+
+  void publish_charge_state(const std::string & state)
+  {
+    if (state == charge_state_) {
+      return;
+    }
+    charge_state_ = state;
+    std_msgs::msg::String m;
+    m.data = state;
+    charge_state_pub_->publish(m);
+    RCLCPP_INFO(get_logger(), "charge_state: %s", state.c_str());
+  }
+
   /// Forward the latest cmd_vel as joystick input; send zero when it is stale or the link lost.
   void control_loop()
   {
@@ -630,6 +838,18 @@ private:
     add_kv(st, "faults", fault_text);
     add_kv(st, "model", model);
     add_kv(st, "firmware", firmware);
+    if (pile_enabled_) {
+      const bool up = pile_up();
+      add_kv(st, "charge_state", charge_state_);
+      add_kv(st, "pile", up ? "up" : (have_pile_state_ ? "pile or bridge lost" : "no bridge"));
+      add_kv(st, "pile_charging", up && pile_state_.charging ? "true" : "false");
+      add_kv(
+        st, "pile_contacts", std::string(pile_state_.contact_neg ? "-" : "") +
+        (pile_state_.contact_pos ? "+" : ""));
+      add_kv(
+        st, "pile_dog_state",
+        pile_state_.dog_state ? l1w_pile_bridge::to_string(*pile_state_.dog_state) : "");
+    }
     if (connected) {
       fill_diagnostics(st);
       publish_battery(st);
@@ -678,8 +898,11 @@ private:
     bs.current = static_cast<float>(current);  // ROS convention: positive while charging
     bs.temperature = b.temp;
     bs.percentage = battery_fraction(b.power);  // the SDK reports 0..100
-    bs.power_supply_status =
-      static_cast<uint8_t>(supply_status(current, b.power, charging_threshold_));
+    // with the pile bridge up, the pile's charging pin; otherwise the current's sign
+    bs.power_supply_status = static_cast<uint8_t>(
+      pile_enabled_ && pile_up() ?
+      supply_status_with_pile(pile_state_.charging, current, b.power, charging_threshold_) :
+      supply_status(current, b.power, charging_threshold_));
     bs.power_supply_technology = sensor_msgs::msg::BatteryState::POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
     bs.present = true;
     battery_pub_->publish(bs);
@@ -747,6 +970,32 @@ private:
   rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr cmd_vel_sub_;
   std::vector<rclcpp::Service<Trigger>::SharedPtr> command_srvs_;
   rclcpp::Service<SetWifi>::SharedPtr set_wifi_srv_;
+
+  // charging pile bridge (charge_pile_bridge); used from the main callback group only
+  bool pile_enabled_{false};
+  std::string pile_ip_;
+  int64_t pile_command_port_{8090};
+  int64_t pile_state_port_{8091};
+  double pile_timeout_{2.0};
+  double lie_down_timeout_{10.0};
+  double dock_timeout_{60.0};
+  double undock_settle_{3.0};
+  double undock_timeout_{15.0};
+  int pile_sock_{-1};
+  sockaddr_in pile_addr_{};
+  l1w_pile_bridge::PileState pile_state_;
+  bool have_pile_state_{false};
+  double pile_state_s_{0.0};
+  std::optional<l1w_pile_bridge::DogState> dog_state_;
+  double dog_state_sent_s_{0.0};
+  uint32_t pile_cmd_id_{0};
+  bool lie_down_pending_{false};
+  double lie_down_since_s_{0.0};
+  ChargeTracker tracker_;
+  std::string charge_state_;
+  rclcpp::Publisher<std_msgs::msg::String>::SharedPtr charge_state_pub_;
+  std::vector<rclcpp::Service<Trigger>::SharedPtr> pile_srvs_;
+  rclcpp::TimerBase::SharedPtr pile_timer_;
 
   rclcpp::TimerBase::SharedPtr control_timer_;
   rclcpp::TimerBase::SharedPtr fast_timer_;

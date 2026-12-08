@@ -28,7 +28,19 @@
     # sign of the SDK's battery current while charging -- verify on the robot
     charging_current_sign: 1
     charging_current_threshold: 0.2  # A, |current| below this at 100 % is FULL
-    release_to_remote_on_exit: true  # on shutdown: zero, then hand control to the vendor remote
+    release_to_remote_on_exit: true
+
+    # Charging pile through l1w_pile_bridge on the motion computer: charge_state, dock, undock,
+    # pile_returning, and battery power_supply_status from the pile's charging pin.
+    charge_pile_bridge: false
+    pile_bridge_ip: "192.168.234.1"   # the motion computer, where l1w_pile_bridge runs
+    pile_command_port: 8090           # the bridge's command port
+    pile_state_port: 8091             # this driver's port for the bridge's state (10 Hz)
+    pile_timeout: 2.0                 # s without a bridge state -> charge_state error
+    lie_down_timeout: 10.0            # s for the dog to report sitting down after dock
+    dock_timeout: 60.0                # s after dock for the pile to charge, else error
+    undock_settle: 3.0                # s after undock before charge_state idle
+    undock_timeout: 15.0              # s after undock with the pile still charging -> error  # on shutdown: zero, then hand control to the vendor remote
 
     # ROLE_SDK commands are ignored until the robot reports function_mode=sdk
     auto_control_right: true    # request CMD_SDK_CONTROL_RIGHT on connect until confirmed
