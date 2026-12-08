@@ -161,7 +161,7 @@ Relative to the namespace (default `l1w`).
 | `odom`, `odom/world_velocity` | `nav_msgs/Odometry`, `geometry_msgs/Vector3Stamped` | SDK odometry with covariances; TF only with `publish_tf` |
 | `joint_states` | `sensor_msgs/JointState` | 16 joints, names match the URDF |
 | `motor_temperature` | `std_msgs/Float32MultiArray` | 16 motors |
-| `battery` | `sensor_msgs/BatteryState` | 1 Hz, `percentage` 0..1 |
+| `battery` | `sensor_msgs/BatteryState` | 1 Hz, `percentage` 0..1, `current` positive while charging, `power_supply_status` CHARGING / FULL / DISCHARGING from the current |
 | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `<ns>/driver`: the contract keys, then modes, versions, speed, Wi-Fi |
 | `<command>` (srv) | `std_srvs/Trigger` | `stand_up`, `sit_down`, `move_mode`, `balance_stand_mode`, `lock_mode`, `emergency_stop`, `slow_speed`, `normal_speed`, `fast_speed`, `crawl_forward`, `climbing_high_platform`, `hand_stand`, `unload_squat`, `enter_lab_mode`, `exit_lab_mode`, `enter_entertainment_mode`, `exit_entertainment_mode`, `control_right`, `*_control_right` |
 | `set_wifi` (srv) | `l1w_driver/srv/SetWifi` | the result shows in `diagnostics` |
@@ -180,6 +180,7 @@ Relative to the namespace (default `l1w`).
 | `stick_yaw_axis`, `stick_lateral_axis` | `2`, `1` | joystick channels of turning and strafing (the SDK documentation has them the other way round) |
 | `stick_invert_yaw`, `stick_invert_lateral` | `false` | true when the robot turns or strafes the wrong way |
 | `cmd_timeout` | `0.5` | s without `cmd_vel` before the sticks return to zero |
+| `charging_current_sign`, `charging_current_threshold` | `1`, `0.2` | sign of the SDK's battery current while charging (verify on the robot) and the A below which 100 % counts as FULL; `battery` `power_supply_status` comes from them |
 | `release_to_remote_on_exit` | `true` | on shutdown, after the zero command, hand control back to the vendor remote (one request, best effort) |
 | `state_timeout` | `5.0` | s without a packet from the robot before the link counts as lost; the SDK cannot tell sooner than 5 s, so a smaller value acts as 5 |
 | `auto_control_right` | `true` | request SDK control on connect until the robot confirms it |

@@ -155,6 +155,34 @@ TEST(Battery, FractionFromPercent)
   EXPECT_TRUE(std::isnan(l1w_driver::battery_fraction(101)));
 }
 
+TEST(Battery, RosCurrentSign)
+{
+  EXPECT_DOUBLE_EQ(l1w_driver::ros_battery_current(2.0, 1), 2.0);
+  EXPECT_DOUBLE_EQ(l1w_driver::ros_battery_current(2.0, -1), -2.0);
+  EXPECT_DOUBLE_EQ(l1w_driver::ros_battery_current(-1.5, -1), 1.5);
+}
+
+TEST(Battery, SupplyStatusFromCurrent)
+{
+  using l1w_driver::SupplyStatus;
+  using l1w_driver::supply_status;
+  EXPECT_EQ(supply_status(3.0, 50, 0.2), SupplyStatus::kCharging);
+  EXPECT_EQ(supply_status(0.3, 100, 0.2), SupplyStatus::kCharging);
+  EXPECT_EQ(supply_status(0.1, 100, 0.2), SupplyStatus::kFull);
+  EXPECT_EQ(supply_status(-0.1, 100, 0.2), SupplyStatus::kFull);
+  EXPECT_EQ(supply_status(-4.0, 100, 0.2), SupplyStatus::kDischarging);
+  EXPECT_EQ(supply_status(0.1, 99, 0.2), SupplyStatus::kDischarging);
+  EXPECT_EQ(supply_status(-2.0, 40, 0.2), SupplyStatus::kDischarging);
+}
+
+TEST(Battery, SupplyStatusValuesMatchBatteryState)
+{
+  // sensor_msgs/BatteryState: CHARGING 1, DISCHARGING 2, FULL 4
+  EXPECT_EQ(static_cast<int>(l1w_driver::SupplyStatus::kCharging), 1);
+  EXPECT_EQ(static_cast<int>(l1w_driver::SupplyStatus::kDischarging), 2);
+  EXPECT_EQ(static_cast<int>(l1w_driver::SupplyStatus::kFull), 4);
+}
+
 TEST(OdomCovariance, DiagonalSetAndSymmetric)
 {
   for (const auto & cov : {l1w_driver::odom_pose_covariance(),

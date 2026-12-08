@@ -24,6 +24,10 @@
     # s without a packet from the robot -> link lost: zero command, diagnostics ERROR. The SDK's
     # IsConnected() cannot tell sooner than 5 s, so a smaller value acts as 5 s.
     state_timeout: 5.0
+    # battery power_supply_status from the current (the SDK sends no charger state over UDP):
+    # sign of the SDK's battery current while charging -- verify on the robot
+    charging_current_sign: 1
+    charging_current_threshold: 0.2  # A, |current| below this at 100 % is FULL
     release_to_remote_on_exit: true  # on shutdown: zero, then hand control to the vendor remote
 
     # ROLE_SDK commands are ignored until the robot reports function_mode=sdk

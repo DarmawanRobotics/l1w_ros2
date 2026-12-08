@@ -130,6 +130,30 @@ inline float battery_fraction(std::int32_t percent)
   return static_cast<float>(percent) / 100.0F;
 }
 
+/// Charge state of the battery, as sensor_msgs/BatteryState's power_supply_status values.
+enum class SupplyStatus : std::uint8_t {kCharging = 1, kDischarging = 2, kFull = 4};
+
+/// Battery current in the ROS convention (positive while charging) from the SDK's current;
+/// `charging_sign` is the sign the SDK's current has while charging (+1 or -1).
+inline double ros_battery_current(double sdk_current_a, int charging_sign)
+{
+  return charging_sign < 0 ? -sdk_current_a : sdk_current_a;
+}
+
+/// The SDK reports no charger state over UDP, so it comes from the current: CHARGING while
+/// more than `threshold_a` flows into the battery, FULL at 100 % with about no current,
+/// DISCHARGING otherwise. `ros_current_a` is positive while charging (ros_battery_current).
+inline SupplyStatus supply_status(double ros_current_a, std::int32_t percent, double threshold_a)
+{
+  if (ros_current_a > threshold_a) {
+    return SupplyStatus::kCharging;
+  }
+  if (percent >= 100 && std::abs(ros_current_a) <= threshold_a) {
+    return SupplyStatus::kFull;
+  }
+  return SupplyStatus::kDischarging;
+}
+
 /// Row-major 6x6 covariance with `diag` on its diagonal (x, y, z, roll, pitch, yaw).
 inline std::array<double, 36> diagonal_covariance(const std::array<double, 6> & diag)
 {

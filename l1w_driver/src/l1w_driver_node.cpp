@@ -90,6 +90,9 @@ public:
         kSdkLinkTimeout, effective_link_timeout(state_timeout_));
     }
     release_to_remote_ = declare_parameter<bool>("release_to_remote_on_exit", true);
+    // the SDK reports no charger state over UDP: charging is read from the battery current
+    charging_sign_ = declare_parameter<int>("charging_current_sign", 1) < 0 ? -1 : 1;
+    charging_threshold_ = declare_parameter<double>("charging_current_threshold", 0.2);
     auto_control_right_ = declare_parameter<bool>("auto_control_right", true);
     control_retry_s_ = declare_parameter<double>("control_right_retry", 1.0);
 
@@ -671,11 +674,12 @@ private:
     sensor_msgs::msg::BatteryState bs;
     bs.header.stamp = get_clock()->now();
     bs.voltage = b.volt;
-    bs.current = b.current;
+    const double current = ros_battery_current(b.current, charging_sign_);
+    bs.current = static_cast<float>(current);  // ROS convention: positive while charging
     bs.temperature = b.temp;
     bs.percentage = battery_fraction(b.power);  // the SDK reports 0..100
-    // the SDK does not say whether the battery charges; the L1W has no dock
-    bs.power_supply_status = sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_UNKNOWN;
+    bs.power_supply_status =
+      static_cast<uint8_t>(supply_status(current, b.power, charging_threshold_));
     bs.power_supply_technology = sensor_msgs::msg::BatteryState::POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
     bs.present = true;
     battery_pub_->publish(bs);
@@ -705,6 +709,8 @@ private:
   LinkMonitor link_;
   double state_timeout_{kSdkLinkTimeout};
   bool release_to_remote_{true};
+  int charging_sign_{1};
+  double charging_threshold_{0.2};
   std::string diag_name_;
 
   std::string odom_frame_;
