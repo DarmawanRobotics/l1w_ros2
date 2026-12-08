@@ -11,6 +11,7 @@
 #include "diagnostic_msgs/msg/diagnostic_array.hpp"
 #include "diagnostic_msgs/msg/diagnostic_status.hpp"
 #include "diagnostic_msgs/msg/key_value.hpp"
+#include "geometry_msgs/msg/transform_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "geometry_msgs/msg/vector3_stamped.hpp"
 #include "nav_msgs/msg/odometry.hpp"
@@ -20,6 +21,7 @@
 #include "sensor_msgs/msg/joint_state.hpp"
 #include "std_msgs/msg/float32_multi_array.hpp"
 #include "std_srvs/srv/trigger.hpp"
+#include "tf2_ros/transform_broadcaster.hpp"
 
 #include "l1w_driver/command_map.hpp"
 #include "l1w_driver/contract.hpp"
@@ -75,6 +77,9 @@ public:
 
     odom_frame_ = declare_parameter<std::string>("odom_frame", "odom");
     base_frame_ = declare_parameter<std::string>("base_frame", "base_link");
+    imu_frame_ = declare_parameter<std::string>("imu_frame", base_frame_);
+    // the estimator owns odom -> base; the SDK odometry is published without TF by default
+    publish_tf_ = declare_parameter<bool>("publish_tf", false);
 
     const auto control_rate = declare_parameter<double>("control_frequency", 50.0);
     const auto fast_rate = declare_parameter<double>("fast_state_rate", 50.0);
@@ -167,6 +172,9 @@ private:
     motor_temp_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>("motor_temperature", 10);
     battery_pub_ = create_publisher<sensor_msgs::msg::BatteryState>("battery", 10);
     diag_pub_ = create_publisher<diagnostic_msgs::msg::DiagnosticArray>("diagnostics", 10);
+    if (publish_tf_) {
+      tf_broadcaster_ = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+    }
   }
 
   /// Subscribe to cmd_vel and cache the latest command.
@@ -359,7 +367,7 @@ private:
 
     sensor_msgs::msg::Imu imu;
     imu.header.stamp = stamp;
-    imu.header.frame_id = base_frame_;
+    imu.header.frame_id = imu_frame_;
     imu.orientation.w = q[0];
     imu.orientation.x = q[1];
     imu.orientation.y = q[2];
@@ -381,7 +389,7 @@ private:
     return imu;
   }
 
-  /// Publish SDK odometry (no TF) and world-frame velocity.
+  /// Publish SDK odometry (TF odom -> base only with publish_tf) and world-frame velocity.
   void publish_odom(const rclcpp::Time & stamp, const geometry_msgs::msg::Quaternion & orientation)
   {
     const auto pos = exec_->GetPosition();
@@ -400,8 +408,23 @@ private:
     odom.twist.twist.linear.x = body_vel[0];
     odom.twist.twist.linear.y = body_vel[1];
     odom.twist.twist.linear.z = body_vel[2];
+    odom.twist.twist.angular.x = gyro[0];
+    odom.twist.twist.angular.y = gyro[1];
     odom.twist.twist.angular.z = gyro[2];
+    odom.pose.covariance = odom_pose_covariance();
+    odom.twist.covariance = odom_twist_covariance();
     odom_pub_->publish(odom);
+
+    if (tf_broadcaster_) {
+      geometry_msgs::msg::TransformStamped tf;
+      tf.header = odom.header;
+      tf.child_frame_id = base_frame_;
+      tf.transform.translation.x = odom.pose.pose.position.x;
+      tf.transform.translation.y = odom.pose.pose.position.y;
+      tf.transform.translation.z = odom.pose.pose.position.z;
+      tf.transform.rotation = odom.pose.pose.orientation;
+      tf_broadcaster_->sendTransform(tf);
+    }
 
     geometry_msgs::msg::Vector3Stamped wv;
     wv.header.stamp = stamp;
@@ -526,6 +549,9 @@ private:
 
   std::string odom_frame_;
   std::string base_frame_;
+  std::string imu_frame_;
+  bool publish_tf_{false};
+  std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster_;
   StickMap sticks_;
   double cmd_timeout_{0.5};
   bool auto_control_right_{true};

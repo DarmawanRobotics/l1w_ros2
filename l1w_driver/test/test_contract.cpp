@@ -72,6 +72,20 @@ TEST(VelocityToSticks, SwappedAndInvertedChannels)
   EXPECT_FLOAT_EQ(joy[2], 1.0F);
 }
 
+TEST(OdomCovariance, DiagonalSetAndSymmetric)
+{
+  for (const auto & cov : {l1w_driver::odom_pose_covariance(),
+      l1w_driver::odom_twist_covariance()})
+  {
+    for (std::size_t r = 0; r < 6; ++r) {
+      EXPECT_GT(cov[r * 6 + r], 0.0);
+      for (std::size_t c = 0; c < 6; ++c) {
+        EXPECT_DOUBLE_EQ(cov[r * 6 + c], cov[c * 6 + r]);
+      }
+    }
+  }
+}
+
 TEST(VelocityToSticks, ZeroCommandIsZeroSticks)
 {
   const auto joy = l1w_driver::velocity_to_sticks({}, StickMap{});

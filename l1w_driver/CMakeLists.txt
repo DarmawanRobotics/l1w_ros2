@@ -18,6 +18,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
+find_package(tf2_ros REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -58,7 +59,7 @@ target_include_directories(l1w_driver_node PRIVATE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(l1w_driver_node zsibot_sdk "${cpp_typesupport_target}")
 ament_target_dependencies(l1w_driver_node
-  rclcpp std_msgs std_srvs geometry_msgs nav_msgs sensor_msgs diagnostic_msgs)
+  rclcpp std_msgs std_srvs geometry_msgs nav_msgs sensor_msgs diagnostic_msgs tf2_ros)
 
 install(TARGETS l1w_driver_node DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY include/ DESTINATION include)

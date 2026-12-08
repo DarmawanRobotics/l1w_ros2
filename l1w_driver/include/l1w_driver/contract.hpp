@@ -43,6 +43,29 @@ inline float to_stick(double v, double full_scale)
   return static_cast<float>(std::clamp(v / full_scale, -1.0, 1.0));
 }
 
+/// Row-major 6x6 covariance with `diag` on its diagonal (x, y, z, roll, pitch, yaw).
+inline std::array<double, 36> diagonal_covariance(const std::array<double, 6> & diag)
+{
+  std::array<double, 36> cov{};
+  for (std::size_t i = 0; i < 6; ++i) {
+    cov[i * 6 + i] = diag[i];
+  }
+  return cov;
+}
+
+/// Pose covariance of the SDK odometry: the leg odometry drifts in x, y and yaw; roll and pitch
+/// come from the IMU.
+inline std::array<double, 36> odom_pose_covariance()
+{
+  return diagonal_covariance({0.05, 0.05, 0.1, 0.01, 0.01, 0.05});
+}
+
+/// Twist covariance of the SDK odometry (body velocities and the gyro's yaw rate).
+inline std::array<double, 36> odom_twist_covariance()
+{
+  return diagonal_covariance({0.01, 0.01, 0.02, 0.01, 0.01, 0.005});
+}
+
 /// How a velocity command becomes the four joystick channels of the zsibot SDK.
 struct StickMap
 {

@@ -28,6 +28,8 @@
 
     odom_frame: "odom"
     base_frame: "base_link"
+    imu_frame: "base_link"    # the SDK's IMU reports in the body frame
+    publish_tf: false         # odom -> base_frame TF from the SDK odometry; Dharma's estimator owns it
 
     control_frequency: 50.0   # Hz
     fast_state_rate: 50.0     # Hz, imu / odom / joints
