@@ -89,7 +89,7 @@ public:
         "without a packet, so the link counts as lost after %.1f s", state_timeout_,
         kSdkLinkTimeout, effective_link_timeout(state_timeout_));
     }
-
+    release_to_remote_ = declare_parameter<bool>("release_to_remote_on_exit", true);
     auto_control_right_ = declare_parameter<bool>("auto_control_right", true);
     control_retry_s_ = declare_parameter<double>("control_right_retry", 1.0);
 
@@ -181,13 +181,26 @@ private:
     return sdk_ready() && link_ok_.load(std::memory_order_acquire);
   }
 
-  /// Send zero, then close the SDK client; a client still waiting for the robot is left to the
-  /// process exit, a destructor that hangs is given up after 1 s.
+  /// Send zero, hand control back to the vendor remote (release_to_remote_on_exit), then close
+  /// the SDK client; a client still waiting for the robot is left to the process exit, a
+  /// destructor that hangs is given up after 1 s. Everything stays within the contract's 2 s.
   void shutdown_sdk()
   {
     if (sdk_ready()) {
       exec_->SetRemote(kZeroSticks, kNoButtons);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let the send thread flush
+      if (release_to_remote_) {
+        if (link_ok()) {
+          // best effort: one request, not confirmed (the robot answers in its function_mode)
+          exec_->SetCmd(zsibot::CmdCode::CMD_REMOTE_CONTROL_RIGHT);
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          RCLCPP_INFO(
+            get_logger(),
+            "shutdown: zero sent, control handed back to the vendor remote");
+        } else {
+          RCLCPP_WARN(get_logger(), "shutdown: no link to the robot, control not handed back");
+        }
+      }
     }
     std::shared_ptr<zsibot::ZsibotExecutor> exec;
     {
@@ -691,6 +704,7 @@ private:
   std::atomic<bool> link_ok_{false};
   LinkMonitor link_;
   double state_timeout_{kSdkLinkTimeout};
+  bool release_to_remote_{true};
   std::string diag_name_;
 
   std::string odom_frame_;

@@ -180,6 +180,7 @@ Relative to the namespace (default `l1w`).
 | `stick_yaw_axis`, `stick_lateral_axis` | `2`, `1` | joystick channels of turning and strafing (the SDK documentation has them the other way round) |
 | `stick_invert_yaw`, `stick_invert_lateral` | `false` | true when the robot turns or strafes the wrong way |
 | `cmd_timeout` | `0.5` | s without `cmd_vel` before the sticks return to zero |
+| `release_to_remote_on_exit` | `true` | on shutdown, after the zero command, hand control back to the vendor remote (one request, best effort) |
 | `state_timeout` | `5.0` | s without a packet from the robot before the link counts as lost; the SDK cannot tell sooner than 5 s, so a smaller value acts as 5 |
 | `auto_control_right` | `true` | request SDK control on connect until the robot confirms it |
 | `control_right_retry` | `1.0` | s between those requests |
@@ -224,8 +225,8 @@ interface of its driver contract v1, relative to the namespace (`robot.driver.na
 
 Every service answers `success: false` with the reason (no link, no control). The driver starts
 without the robot and waits for it; with no packet from the robot for 5 s it commands zero,
-reports ERROR and reconnects by itself; on SIGINT or SIGTERM it sends zero and exits within 2 s.
-The L1W has no auto-charge, so there is no `charge_state`, `dock` or `undock`.
+reports ERROR and reconnects by itself; on SIGINT or SIGTERM it sends zero, hands control back to the vendor remote
+(`release_to_remote_on_exit`) and exits within 2 s. The L1W has no auto-charge, so there is no `charge_state`, `dock` or `undock`.
 
 **Deviation: link loss after 5 s, not 1 s.** The zsibot SDK's only liveness signal is
 `IsConnected()`: true while a packet of any type arrived within 5 s, a timeout hard-coded in

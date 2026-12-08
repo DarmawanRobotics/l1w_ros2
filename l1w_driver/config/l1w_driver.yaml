@@ -24,6 +24,7 @@
     # s without a packet from the robot -> link lost: zero command, diagnostics ERROR. The SDK's
     # IsConnected() cannot tell sooner than 5 s, so a smaller value acts as 5 s.
     state_timeout: 5.0
+    release_to_remote_on_exit: true  # on shutdown: zero, then hand control to the vendor remote
 
     # ROLE_SDK commands are ignored until the robot reports function_mode=sdk
     auto_control_right: true    # request CMD_SDK_CONTROL_RIGHT on connect until confirmed
