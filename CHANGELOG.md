@@ -16,11 +16,13 @@ The driver follows the Dharma robot driver contract v1.
   `stick_max_*` scaling; by default equal to `stick_max_*`.
 - `l1w_driver`: `publish_tf` (default `false`) broadcasts `odom` → `base_link` from the SDK
   odometry; `imu_frame` (default `base_link`) names the frame of `imu`.
-- `l1w_driver`: `state_timeout` (default 1 s): with no new state from the robot for that long the
+- `l1w_driver`: `state_timeout` (default 5 s): with no packet from the robot for that long the
   link counts as lost: zero command, diagnostics ERROR, control requested again once the robot is
-  back.
+  back. The link comes from the SDK's `IsConnected()`, which cannot tell sooner than 5 s.
+- `l1w_driver`: `release_to_remote_on_exit` (default `true`): on shutdown, after the zero
+  command, one request hands control back to the vendor remote (best effort, logged).
 - `l1w_driver`: unit tests (gtest) of the contract logic: clamp and stick mapping, diagnostics
-  levels, link watchdog, battery fraction, odometry covariances.
+  levels, link monitor, battery fraction, odometry covariances.
 - CI: the driver without a robot must publish `l1w/driver` diagnostics (connected false, ERROR),
   offer `control_right` and stop within 2 s of SIGINT.
 
@@ -36,13 +38,23 @@ The driver follows the Dharma robot driver contract v1.
 - `l1w_driver`: `odom` carries pose and twist covariances and the full body angular velocity.
 - `l1w_driver`: `battery` sets `power_supply_status` (unknown: the SDK does not report charging)
   and `percentage` NaN when the SDK's value is outside 0..100.
-- `l1w_driver`: on SIGINT or SIGTERM the driver sends zero and closes the SDK within 2 s.
+- `l1w_driver`: on SIGINT or SIGTERM the driver sends zero, hands control back to the vendor
+  remote and closes the SDK within 2 s.
 - README: the robot runs Dharma with the config folder `dharma_robots/l1w`; the Pashupati section
   is replaced by a Dharma one and a driver contract section.
 
 ### Deprecated
 
 - `l1w_driver`: `sdk_control_right`, an alias of `control_right`.
+
+### Known gaps
+
+- `l1w_driver`: a lost link shows after 5 s, not the contract's 1 s. The zsibot SDK's only
+  liveness signal is `IsConnected()` (a packet within 5 s, hard-coded in `libzsibot.a`; no
+  receive time, sequence or callback), and the protocol leaves no room for a second heartbeat
+  socket next to the SDK's.
+- `l1w_driver`: `battery` `power_supply_status` stays UNKNOWN until the SDK has a charging field
+  or the sign of the battery current while charging is verified on the robot.
 
 ## [0.1.0]
 
