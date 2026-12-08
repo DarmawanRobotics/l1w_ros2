@@ -226,8 +226,10 @@ interface of its driver contract v1, relative to the namespace (`robot.driver.na
 
 Every service answers `success: false` with the reason (no link, no control). The driver starts
 without the robot and waits for it; with no packet from the robot for 5 s it commands zero,
-reports ERROR and reconnects by itself; on SIGINT or SIGTERM it sends zero, hands control back to the vendor remote
-(`release_to_remote_on_exit`) and exits within 2 s. The L1W has no auto-charge, so there is no `charge_state`, `dock` or `undock`.
+reports ERROR and reconnects by itself; on SIGINT or SIGTERM it sends zero, hands control back
+to the vendor remote (`release_to_remote_on_exit`) and exits within 2 s. `charge_state`, `dock`
+and `undock` are not offered yet: the charging pile is out of the driver's reach (see
+[Charging](#charging)).
 
 **Deviation: link loss after 5 s, not 1 s.** The zsibot SDK's only liveness signal is
 `IsConnected()`: true while a packet of any type arrived within 5 s, a timeout hard-coded in
@@ -235,6 +237,53 @@ reports ERROR and reconnects by itself; on SIGINT or SIGTERM it sends zero, hand
 need a second UDP socket on the SDK's ports, which the protocol does not provide for (the SDK
 already binds the state port, and a second heartbeat sender would be a second client). So the
 driver uses `IsConnected()`, and a lost link shows after 5 s.
+
+## Charging
+
+The L1W has a charging pile, but nothing of it reaches the Jetson today:
+
+- The pile talks Bluetooth to the motion computer (RK3588S, `/dev/ttyUSB0`), MAVLink every
+  100 ms: charging-pin status (0 not charging, 1 charging), the negative and positive electrode
+  contacts, the QR `tag_id`, the fill light. The vendor's platform process (`arc_platform`)
+  holds that port.
+- The pile charges only after the dog sends `dog_lying_down`; `dog_returning` switches its
+  power off and its QR fill lights on (back to unknown after 5 min without `dog_lying_down`);
+  `dog_status_unknown` switches lights and power off. The vendor sends these with the scripts
+  and the SDK library of `charge_pile_xg_lib_v1.0.3b.zip` (pile hardware V1.1), run on the
+  RK3588S; a running script stops the platform's own use of the port.
+- The zsibot UDP SDK has none of it: no charge command, and its battery state is current,
+  error, percentage, temperature and voltage only. The BMS `work_state` (charging, charger
+  inserted) is in shared memory on the RK3588S (`lowlevel.h`, `/bms_shm`), not on the network.
+  The vendor's navigation stack (roamerx) publishes `/battery_status` with the status UNKNOWN.
+
+So the driver reports `battery` `power_supply_status` from the sign of the battery current
+(`charging_current_sign`, to verify on the robot) and offers no `charge_state`, `dock` or
+`undock`: a current sign alone cannot tell docking from charging, and the pile needs commands
+only the RK3588S can send.
+
+**Design: a pile bridge on the RK3588S.** A small process on the motion computer, built on the
+vendor's pile SDK library, owns `/dev/ttyUSB0` in place of the platform's pile handling and
+talks to the Jetson over UDP JSON on the robot network (like the zsibot SDK, its own port):
+
+- out, 10 Hz: `{"type": "pile", "charging": 0|1, "contact_neg": 0|1, "contact_pos": 0|1,
+  "tag_id": n, "light": 0|1, "connected": true|false}`;
+- in: `{"type": "pile_cmd", "state": "returning" | "lying_down" | "unknown"}`, repeated by the
+  bridge to the pile until the next command.
+
+The driver would then, behind a `charge_pile_bridge` parameter (default off):
+
+- publish `charge_state` (latched): `docking` after `dock` until the pile charges, `charging`
+  while the charging pin is 1 and both contacts close, `undocking` after `undock` until the dog
+  stands, `idle` otherwise, `error` on a lost bridge or a pile that does not charge within a
+  timeout after `lying_down`;
+- `dock`: send `returning` (the pile lights its tag), Dharma docks on the tag with its own
+  docking, then the driver sits the dog down and sends `lying_down`;
+- `undock`: send `unknown` (the pile cuts power), then stand the dog up;
+- set `battery` `power_supply_status` from the charging pin instead of the current sign.
+
+Still needed from the vendor or the robot: `charge_pile_xg_lib_v1.0.3b.zip` (not in this
+repository), whether `arc_platform` may give up `/dev/ttyUSB0` while it runs the motion stack,
+and the pile's MAVLink message definition.
 
 ## Dharma
 
