@@ -22,6 +22,7 @@
 #include "std_srvs/srv/trigger.hpp"
 
 #include "l1w_driver/command_map.hpp"
+#include "l1w_driver/contract.hpp"
 #include "l1w_driver/srv/set_wifi.hpp"
 #include "zsibot_sdk/zsibot_api.h"  // never `using namespace zsibot`: float32_t clashes on aarch64
 
@@ -35,15 +36,6 @@ using DiagStatus = diagnostic_msgs::msg::DiagnosticStatus;
 namespace
 {
 const std::array<float, 14> kNoButtons{};
-
-/// Scale a velocity to a joystick value in [-1, 1].
-float normalize(double v, double full_scale)
-{
-  if (full_scale < 1e-6) {
-    return 0.0F;
-  }
-  return static_cast<float>(std::clamp(v / full_scale, -1.0, 1.0));
-}
 
 /// Default joint names in SDK order: legs [LF, RF, LR, RR] x joints [abad, hip, knee, foot].
 std::vector<std::string> default_joint_names()
@@ -69,9 +61,13 @@ public:
     const auto send_port = declare_parameter<int>("send_port", 8081);
     const auto recv_port = declare_parameter<int>("recv_port", 8080);
 
-    stick_vx_ = declare_parameter<double>("stick_max_vx", 1.0);
-    stick_vy_ = declare_parameter<double>("stick_max_vy", 0.5);
-    stick_wz_ = declare_parameter<double>("stick_max_wz", 1.5);
+    sticks_.full_scale.vx = declare_parameter<double>("stick_max_vx", 1.0);
+    sticks_.full_scale.vy = declare_parameter<double>("stick_max_vy", 0.5);
+    sticks_.full_scale.wz = declare_parameter<double>("stick_max_wz", 1.5);
+    // the driver's clamp (contract names); by default the velocity of a full stick
+    sticks_.max.vx = declare_parameter<double>("max_vx", sticks_.full_scale.vx);
+    sticks_.max.vy = declare_parameter<double>("max_vy", sticks_.full_scale.vy);
+    sticks_.max.wz = declare_parameter<double>("max_wz", sticks_.full_scale.wz);
     setup_stick_axes();
     cmd_timeout_ = declare_parameter<double>("cmd_timeout", 0.5);
     auto_control_right_ = declare_parameter<bool>("auto_control_right", true);
@@ -145,16 +141,18 @@ private:
       yaw = 2;
       lateral = 1;
     }
-    yaw_axis_ = static_cast<std::size_t>(yaw);
-    lateral_axis_ = static_cast<std::size_t>(lateral);
-    yaw_sign_ = declare_parameter<bool>("stick_invert_yaw", false) ? -1.0F : 1.0F;
-    lateral_sign_ = declare_parameter<bool>("stick_invert_lateral", false) ? -1.0F : 1.0F;
+    sticks_.yaw_axis = static_cast<std::size_t>(yaw);
+    sticks_.lateral_axis = static_cast<std::size_t>(lateral);
+    sticks_.yaw_sign = declare_parameter<bool>("stick_invert_yaw", false) ? -1.0F : 1.0F;
+    sticks_.lateral_sign = declare_parameter<bool>("stick_invert_lateral", false) ? -1.0F : 1.0F;
     // in the journal, so a robot running an older driver (no such line) is easy to spot
     RCLCPP_INFO(
       get_logger(),
-      "cmd_vel -> joystick: forward on channel 0, yaw on %zu%s, lateral on %zu%s",
-      yaw_axis_, yaw_sign_ < 0.0F ? " (inverted)" : "",
-      lateral_axis_, lateral_sign_ < 0.0F ? " (inverted)" : "");
+      "cmd_vel -> joystick: forward on channel 0, yaw on %zu%s, lateral on %zu%s; "
+      "clamp %.2f m/s, %.2f m/s, %.2f rad/s",
+      sticks_.yaw_axis, sticks_.yaw_sign < 0.0F ? " (inverted)" : "",
+      sticks_.lateral_axis, sticks_.lateral_sign < 0.0F ? " (inverted)" : "",
+      sticks_.max.vx, sticks_.max.vy, sticks_.max.wz);
   }
 
   /// Create all state publishers.
@@ -327,9 +325,8 @@ private:
       std::lock_guard<std::mutex> lk(cmd_mtx_);
       const double age = std::chrono::duration<double>(Clock::now() - last_cmd_time_).count();
       if (have_cmd_ && age < cmd_timeout_) {
-        joy[0] = normalize(last_cmd_.linear.x, stick_vx_);
-        joy[yaw_axis_] = yaw_sign_ * normalize(last_cmd_.angular.z, stick_wz_);
-        joy[lateral_axis_] = lateral_sign_ * normalize(last_cmd_.linear.y, stick_vy_);
+        joy = velocity_to_sticks(
+          {last_cmd_.linear.x, last_cmd_.linear.y, last_cmd_.angular.z}, sticks_);
       }
     }
     exec_->SetRemote(joy, kNoButtons);
@@ -529,13 +526,7 @@ private:
 
   std::string odom_frame_;
   std::string base_frame_;
-  double stick_vx_{1.0};
-  double stick_vy_{0.5};
-  double stick_wz_{1.5};
-  std::size_t yaw_axis_{2};
-  std::size_t lateral_axis_{1};
-  float yaw_sign_{1.0F};
-  float lateral_sign_{1.0F};
+  StickMap sticks_;
   double cmd_timeout_{0.5};
   bool auto_control_right_{true};
   double control_retry_s_{1.0};

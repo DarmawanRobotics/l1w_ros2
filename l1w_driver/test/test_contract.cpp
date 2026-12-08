@@ -1,0 +1,81 @@
+#include <gtest/gtest.h>
+
+#include <cmath>
+#include <limits>
+
+#include "l1w_driver/contract.hpp"
+
+using l1w_driver::StickMap;
+using l1w_driver::Velocity;
+
+TEST(ClampVelocity, ClampsEachComponentToItsLimit)
+{
+  const auto v = l1w_driver::clamp_velocity({2.0, -1.0, 3.0}, {1.0, 0.5, 1.5});
+  EXPECT_DOUBLE_EQ(v.vx, 1.0);
+  EXPECT_DOUBLE_EQ(v.vy, -0.5);
+  EXPECT_DOUBLE_EQ(v.wz, 1.5);
+}
+
+TEST(ClampVelocity, KeepsValuesInsideTheLimits)
+{
+  const auto v = l1w_driver::clamp_velocity({0.3, -0.2, 0.1}, {1.0, 0.5, 1.5});
+  EXPECT_DOUBLE_EQ(v.vx, 0.3);
+  EXPECT_DOUBLE_EQ(v.vy, -0.2);
+  EXPECT_DOUBLE_EQ(v.wz, 0.1);
+}
+
+TEST(ClampVelocity, NonFiniteAndZeroLimitGiveZero)
+{
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  const double inf = std::numeric_limits<double>::infinity();
+  const auto v = l1w_driver::clamp_velocity({nan, inf, 0.5}, {1.0, 0.5, 0.0});
+  EXPECT_DOUBLE_EQ(v.vx, 0.0);
+  EXPECT_DOUBLE_EQ(v.vy, 0.0);
+  EXPECT_DOUBLE_EQ(v.wz, 0.0);
+}
+
+TEST(ToStick, ScalesAndSaturates)
+{
+  EXPECT_FLOAT_EQ(l1w_driver::to_stick(0.5, 1.0), 0.5F);
+  EXPECT_FLOAT_EQ(l1w_driver::to_stick(-3.0, 1.0), -1.0F);
+  EXPECT_FLOAT_EQ(l1w_driver::to_stick(1.0, 0.0), 0.0F);
+}
+
+TEST(VelocityToSticks, DefaultChannels)
+{
+  StickMap map;  // yaw on 2, lateral on 1
+  const auto joy = l1w_driver::velocity_to_sticks({0.5, 0.25, 0.75}, map);
+  EXPECT_FLOAT_EQ(joy[0], 0.5F);
+  EXPECT_FLOAT_EQ(joy[1], 0.5F);   // 0.25 / 0.5
+  EXPECT_FLOAT_EQ(joy[2], 0.5F);   // 0.75 / 1.5
+  EXPECT_FLOAT_EQ(joy[3], 0.0F);   // head never moves
+}
+
+TEST(VelocityToSticks, ClampBelowFullScale)
+{
+  StickMap map;
+  map.max = {0.5, 0.25, 0.75};  // the clamp is half the stick scale
+  const auto joy = l1w_driver::velocity_to_sticks({2.0, -2.0, 2.0}, map);
+  EXPECT_FLOAT_EQ(joy[0], 0.5F);
+  EXPECT_FLOAT_EQ(joy[1], -0.5F);
+  EXPECT_FLOAT_EQ(joy[2], 0.5F);
+}
+
+TEST(VelocityToSticks, SwappedAndInvertedChannels)
+{
+  StickMap map;
+  map.yaw_axis = 1;
+  map.lateral_axis = 2;
+  map.yaw_sign = -1.0F;
+  const auto joy = l1w_driver::velocity_to_sticks({0.0, 0.5, 1.5}, map);
+  EXPECT_FLOAT_EQ(joy[1], -1.0F);
+  EXPECT_FLOAT_EQ(joy[2], 1.0F);
+}
+
+TEST(VelocityToSticks, ZeroCommandIsZeroSticks)
+{
+  const auto joy = l1w_driver::velocity_to_sticks({}, StickMap{});
+  for (const float j : joy) {
+    EXPECT_FLOAT_EQ(j, 0.0F);
+  }
+}

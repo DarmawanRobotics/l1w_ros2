@@ -9,6 +9,11 @@
     stick_max_vx: 1.0     # m/s
     stick_max_vy: 0.5     # m/s
     stick_max_wz: 1.5     # rad/s
+    # The driver's clamp of cmd_vel (Dharma driver contract), applied before the stick scaling;
+    # at most the stick_max_* above (a larger value saturates the stick there).
+    max_vx: 1.0           # m/s
+    max_vy: 0.5           # m/s
+    max_wz: 1.5           # rad/s
     # Joystick channel of each motion. The SDK documents [forward, rotation, left/right, head],
     # but the L1W turns on 2 and strafes on 1. Positive = turn / move left (ROS convention).
     stick_yaw_axis: 2
