@@ -240,20 +240,19 @@ private:
       return false;
     }
     const bool is_estop = (name == "emergency_stop");
-    const bool is_right =
-      (name.size() > 14 && name.compare(name.size() - 14, 14, "_control_right") == 0);
+    const bool is_right = is_control_right_command(name);
     if (is_estop) {
       std::lock_guard<std::mutex> lk(cmd_mtx_);
       have_cmd_ = false;
     }
     if (!is_estop && !is_right && !has_sdk_control()) {
       res_msg = std::string("rejected: function_mode=") +
-        function_mode_name(exec_->GetFunctionMode()) + ", call sdk_control_right first";
+        function_mode_name(exec_->GetFunctionMode()) + ", call control_right first";
       RCLCPP_WARN(get_logger(), "%s (%s)", res_msg.c_str(), name.c_str());
       return false;
     }
     exec_->SetCmd(it->second);
-    if (name == "sdk_control_right") {
+    if (takes_sdk_control(name)) {
       control_requested_ = true;
       last_right_req_ = Clock::now();
     }
@@ -298,7 +297,7 @@ private:
     if (control_confirmed_) {
       RCLCPP_WARN_THROTTLE(
         get_logger(), *get_clock(), 5000,
-        "control taken by %s, call sdk_control_right to take it back",
+        "control taken by %s, call control_right to take it back",
         function_mode_name(exec_->GetFunctionMode()));
       return;
     }
