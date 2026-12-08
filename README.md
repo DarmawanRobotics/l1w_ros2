@@ -50,6 +50,12 @@ robot command.
   (5 s) counts as a lost link: zero command, diagnostics ERROR, control requested again when the
   robot is back.
 
+**Charging pile** (`l1w_pile_bridge`)
+- A small bridge for the motion computer: the pile's state (charging pin, contacts, tag) to the
+  driver at 10 Hz, the dog's state (`returning`, `lying_down`, `unknown`) to the pile.
+- With it the driver publishes `charge_state` and offers `dock` and `undock`
+  ([Charging](#charging)).
+
 **Description** (`l1w_description`)
 - xacro URDF from the SolidWorks export: 16 joints (abad, hip, knee, wheel per leg) with meshes.
 - Livox MID-360, RealSense D435i and front camera frames from the robot's calibration.
@@ -66,7 +72,7 @@ robot command.
 | Part | Address |
 |---|---|
 | Jetson Orin NX, runs these packages | `192.168.234.234` on the robot network |
-| Motion computer (Firefly RK3588) | `192.168.234.1`, UDP `8081` (commands) and `8080` (state) |
+| Motion computer (Firefly RK3588) | `192.168.234.1`, UDP `8081` (commands) and `8080` (state); `l1w_pile_bridge` on `8090` (its state to the Jetson's `8091`) |
 | Livox MID-360 | `192.168.123.20`; the Jetson is `192.168.123.19` on that cable |
 | RealSense D435i | USB, librealsense's libusb backend |
 
@@ -77,6 +83,7 @@ robot command.
 | [`l1w_driver`](l1w_driver) | `l1w_driver_node`, the bridge to the zsibot SDK, and `srv/SetWifi` |
 | [`l1w_description`](l1w_description) | xacro URDF (body, Livox MID-360, RealSense D435i, front camera), meshes, RViz view, `check_frames.py` |
 | [`l1w_bringup`](l1w_bringup) | `bringup.launch.py`, the Livox and RealSense settings |
+| [`l1w_pile_bridge`](l1w_pile_bridge) | the charging pile bridge for the motion computer (plain CMake, no ROS) and its UDP JSON protocol, which `l1w_driver` uses |
 
 `livox_ros_driver2` and `realsense2_camera` are not vendored here. They live in the parent
 workspace (the RealSense driver from apt), so every robot package there shares one copy of each.
@@ -222,14 +229,16 @@ interface of its driver contract v1, relative to the namespace (`robot.driver.na
 | `stand_up`, `sit_down` (srv) | `std_srvs/Trigger` | stand ready for `cmd_vel`; lie down |
 | `emergency_stop` (srv) | `std_srvs/Trigger` | soft stop; accepted without control |
 | `control_right` (srv) | `std_srvs/Trigger` | take motion control from the vendor remote |
+| `charge_state` | `std_msgs/String` | only with `charge_pile_bridge`; latched; `idle`, `docking`, `charging`, `undocking`, `error` |
+| `dock`, `undock` (srv) | `std_srvs/Trigger` | only with `charge_pile_bridge`; on the pile: sit down, then `lying_down` to the pile; `unknown` to the pile, then stand up |
 | others (srv) | `std_srvs/Trigger` | robot-specific: gaits, speed gears, `sdk_control_right` (alias of `control_right`), `remote_control_right`, ... |
 
 Every service answers `success: false` with the reason (no link, no control). The driver starts
 without the robot and waits for it; with no packet from the robot for 5 s it commands zero,
 reports ERROR and reconnects by itself; on SIGINT or SIGTERM it sends zero, hands control back
 to the vendor remote (`release_to_remote_on_exit`) and exits within 2 s. `charge_state`, `dock`
-and `undock` are not offered yet: the charging pile is out of the driver's reach (see
-[Charging](#charging)).
+and `undock` exist only with `charge_pile_bridge: true` and `l1w_pile_bridge` running on the
+motion computer (see [Charging](#charging)).
 
 **Deviation: link loss after 5 s, not 1 s.** The zsibot SDK's only liveness signal is
 `IsConnected()`: true while a packet of any type arrived within 5 s, a timeout hard-coded in
@@ -240,50 +249,63 @@ driver uses `IsConnected()`, and a lost link shows after 5 s.
 
 ## Charging
 
-The L1W has a charging pile, but nothing of it reaches the Jetson today:
+The charging pile talks Bluetooth to the motion computer (RK3588S, `/dev/ttyUSB0`), MAVLink
+every 100 ms: charging pin, the negative and positive electrode contacts, its QR `tag_id`, its
+fill light. It charges only after the dog tells it `lying_down` and both electrodes touch;
+`returning` switches its power off and its tag light on (back to unknown after 5 min without
+`lying_down`), `unknown` switches light and power off. None of this is in the zsibot UDP SDK, so
+a small bridge on the motion computer carries it to the driver.
 
-- The pile talks Bluetooth to the motion computer (RK3588S, `/dev/ttyUSB0`), MAVLink every
-  100 ms: charging-pin status (0 not charging, 1 charging), the negative and positive electrode
-  contacts, the QR `tag_id`, the fill light. The vendor's platform process (`arc_platform`)
-  holds that port.
-- The pile charges only after the dog sends `dog_lying_down`; `dog_returning` switches its
-  power off and its QR fill lights on (back to unknown after 5 min without `dog_lying_down`);
-  `dog_status_unknown` switches lights and power off. The vendor sends these with the scripts
-  and the SDK library of `charge_pile_xg_lib_v1.0.3b.zip` (pile hardware V1.1), run on the
-  RK3588S; a running script stops the platform's own use of the port.
-- The zsibot UDP SDK has none of it: no charge command, and its battery state is current,
-  error, percentage, temperature and voltage only. The BMS `work_state` (charging, charger
-  inserted) is in shared memory on the RK3588S (`lowlevel.h`, `/bms_shm`), not on the network.
-  The vendor's navigation stack (roamerx) publishes `/battery_status` with the status UNKNOWN.
+```
+pile ──Bluetooth/MAVLink──► RK3588S: l1w_pile_bridge ──UDP JSON──► Jetson: l1w_driver
+                                     (vendor pile SDK)   :8091 ◄── state 10 Hz
+                                                         :8090 ──► dog_state, ack back
+```
 
-So the driver reports `battery` `power_supply_status` from the sign of the battery current
-(`charging_current_sign`, to verify on the robot) and offers no `charge_state`, `dock` or
-`undock`: a current sign alone cannot tell docking from charging, and the pile needs commands
-only the RK3588S can send.
+**`l1w_pile_bridge`** (plain CMake, runs on the RK3588S) owns the pile's port through the
+vendor's pile SDK, sends the pile's state to the driver at 10 Hz and takes
+`{"dog_state": "returning" | "lying_down" | "unknown"}` from the driver's address only,
+answering each with an ack; it repeats the dog state to the pile every second, as the vendor's
+tools do. The protocol is in
+[`protocol.hpp`](l1w_pile_bridge/include/l1w_pile_bridge/protocol.hpp). `--fake` runs a
+simulated pile (it charges 2 s after `lying_down`) for trying the driver without the robot.
 
-**Design: a pile bridge on the RK3588S.** A small process on the motion computer, built on the
-vendor's pile SDK library, owns `/dev/ttyUSB0` in place of the platform's pile handling and
-talks to the Jetson over UDP JSON on the robot network (like the zsibot SDK, its own port):
+The vendor's pile SDK is not in this repository and has no license to redistribute it: get
+`charge_pile_xg_lib_v1.0.3b.zip` (the package for pile hardware V1.1) from ZSBot / Genisom and
+unzip its `xg_charge_pile_sdk.zip`. On the RK3588S:
 
-- out, 10 Hz: `{"type": "pile", "charging": 0|1, "contact_neg": 0|1, "contact_pos": 0|1,
-  "tag_id": n, "light": 0|1, "connected": true|false}`;
-- in: `{"type": "pile_cmd", "state": "returning" | "lying_down" | "unknown"}`, repeated by the
-  bridge to the pile until the next command.
+```bash
+cmake -S l1w_pile_bridge -B build -DCHARGE_PILE_SDK_DIR=<path>/xg_charge_pile_sdk
+cmake --build build -j4 && sudo cmake --install build --prefix /usr/local
+sudo install -m 644 l1w_pile_bridge/systemd/l1w-pile-bridge.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now l1w-pile-bridge
+```
 
-The driver would then, behind a `charge_pile_bridge` parameter (default off):
+The bridge runs as root: like the vendor's `dog_lying_down` tools, the SDK runs
+`sudo robot-launch stop arc_platform` at start (the platform process otherwise holds
+`/dev/ttyUSB0`) and resets the Bluetooth module through GPIO 63. Set the Jetson's address in
+`DRIVER_IP` (`/etc/default/l1w-pile-bridge`). Without `CHARGE_PILE_SDK_DIR` (CI, x86) only the
+simulated pile is built.
 
-- publish `charge_state` (latched): `docking` after `dock` until the pile charges, `charging`
-  while the charging pin is 1 and both contacts close, `undocking` after `undock` until the dog
-  stands, `idle` otherwise, `error` on a lost bridge or a pile that does not charge within a
-  timeout after `lying_down`;
-- `dock`: send `returning` (the pile lights its tag), Dharma docks on the tag with its own
-  docking, then the driver sits the dog down and sends `lying_down`;
-- `undock`: send `unknown` (the pile cuts power), then stand the dog up;
-- set `battery` `power_supply_status` from the charging pin instead of the current sign.
+**In the driver** (`charge_pile_bridge: true`, `pile_bridge_ip`, `pile_command_port`,
+`pile_state_port`):
 
-Still needed from the vendor or the robot: `charge_pile_xg_lib_v1.0.3b.zip` (not in this
-repository), whether `arc_platform` may give up `/dev/ttyUSB0` while it runs the motion stack,
-and the pile's MAVLink message definition.
+- `charge_state` (latched): `docking` after `dock` until the pile charges (`dock_timeout`, 60 s,
+  else `error`), `charging` while the pile's charging pin is set, `undocking` after `undock`
+  until the pile stops charging and `undock_settle` passed, `idle` otherwise; `error` while no
+  bridge state arrives for `pile_timeout` (2 s) or the pile's link is down.
+- `dock` (called on the pad): `sit_down`; once the robot reports sitting
+  (`lie_down_timeout`, 10 s) the driver tells the pile `lying_down`.
+- `undock`: tells the pile `unknown` (its power goes off), then `stand_up`.
+- `pile_returning`: tells the pile `returning` (tag light on, power off), e.g. before a docking
+  run in the dark.
+- `battery` `power_supply_status` follows the pile's charging pin while the bridge is up (FULL
+  and DISCHARGING still from the percentage and the current).
+
+With Dharma's tag docking (`docking_node`), in the robot folder's `stack.yaml`:
+`hooks.start_charge: [/l1w/dock]`, `hooks.stop_charge: [/l1w/undock]`, `hooks.engage` and
+`hooks.release` empty (dock and undock sit and stand), `charge.confirm_timeout_sec: 60.0` so
+docking waits for the pile to charge.
 
 ## Dharma
 
@@ -318,16 +340,19 @@ Dharma. Start `l1w_bringup` yourself, or let Dharma start it: `robot_driver:=l1w
 ## Develop
 
 CI ([ci.yml](.github/workflows/ci.yml)) runs on every push and pull request:
-- builds the three packages with the zsibot SDK in ROS 2 Humble, on x86_64 and on aarch64 like
+- builds the four packages (the pile bridge without the vendor's pile SDK) with the zsibot SDK in ROS 2 Humble, on x86_64 and on aarch64 like
   the Jetson;
 - runs `colcon test`: the ament linters of `l1w_driver` (uncrustify, flake8, pep257, lint_cmake,
   xmllint);
 - expands the URDF with several argument sets and checks it with `check_urdf`, and parses every
   launch file;
 - runs the unit tests of the driver's contract logic (gtest: clamp and stick mapping,
-  diagnostics levels, link watchdog, battery, odometry covariances);
+  diagnostics levels, link monitor, battery, odometry covariances, charge state) and of
+  `l1w_pile_bridge` (protocol, command handling, the simulated pile);
 - starts the driver without a robot: it must publish diagnostics (`l1w/driver`, connected
-  false), offer `control_right`, and stop within 2 s of SIGINT;
+  false), offer `control_right` but no `dock`, and stop within 2 s of SIGINT;
+- runs `l1w_pile_bridge --fake` with the driver (`charge_pile_bridge:=true`): `charge_state`
+  must be `idle` and `pile_returning` must reach the bridge;
 - runs shellcheck on `script/`, flake8 on every Python file, and parses the XML, YAML and JSON
   files.
 

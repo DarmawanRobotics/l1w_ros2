@@ -114,10 +114,42 @@ jobs:
           [[ "$diag" == *"name: l1w/driver"* ]] || fail "no l1w/driver status"
           [[ "$diag" == *"key: connected"*"value: 'false'"* ]] || fail "connected not false"
           [[ "$diag" == *'level: "\x02"'* ]] || fail "level not ERROR"
-          ros2 service list | grep -qx /l1w/control_right || fail "no control_right service"
+          services=$(ros2 service list)
+          grep -qx /l1w/control_right <<< "$services" || fail "no control_right service"
+          # dock and undock exist only with charge_state, i.e. with the pile bridge
+          if grep -qx /l1w/dock <<< "$services"; then fail "dock without charge_pile_bridge"; fi
           grep -q "cmd_vel -> joystick" "$log" || fail "parameters not read"
           start=$(date +%s%N)
           kill -INT "$pid"
           for _ in $(seq 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
           kill -0 "$pid" 2>/dev/null && fail "still running 2 s after SIGINT"
           echo "stopped in $(( ($(date +%s%N) - start) / 1000000 )) ms"
+      - name: Pile bridge (simulated pile)
+        run: |
+          # l1w_pile_bridge without the vendor's pile SDK runs only --fake; the driver with
+          # charge_pile_bridge:=true must report charge_state and reach the bridge.
+          source install/setup.bash
+          install/l1w_pile_bridge/bin/l1w_pile_bridge --driver-ip 127.0.0.1 --fake \
+            > /tmp/bridge.log 2>&1 &
+          bridge=$!
+          install/l1w_driver/lib/l1w_driver/l1w_driver_node --ros-args -r __ns:=/l1w \
+            --params-file install/l1w_driver/share/l1w_driver/config/l1w_driver.yaml \
+            -p robot_ip:=127.0.0.1 -p charge_pile_bridge:=true -p pile_bridge_ip:=127.0.0.1 \
+            > /tmp/l1w_driver.log 2>&1 &
+          driver=$!
+          fail() {
+            echo "::error title=Pile bridge::$1 $(head -c 1500 /tmp/l1w_driver.log | tr '\n' ' ')"
+            exit 1
+          }
+          state=$(timeout 20 ros2 topic echo --once --qos-durability transient_local \
+            --qos-reliability reliable /l1w/charge_state std_msgs/msg/String) || fail "no charge_state"
+          sleep 1
+          state=$(timeout 10 ros2 topic echo --once --qos-durability transient_local \
+            --qos-reliability reliable /l1w/charge_state std_msgs/msg/String)
+          [[ "$state" == *"data: idle"* ]] || fail "charge_state not idle: $state"
+          reply=$(timeout 10 ros2 service call /l1w/pile_returning std_srvs/srv/Trigger)
+          [[ "$reply" == *"success=True"* ]] || fail "pile_returning: $reply"
+          sleep 0.5
+          grep -q '"dog_state":"returning"' /tmp/bridge.log || fail "the bridge got no command"
+          kill -INT "$driver" "$bridge"
+          wait "$driver" "$bridge" || true

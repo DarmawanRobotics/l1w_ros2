@@ -18,6 +18,7 @@
   <depend>sensor_msgs</depend>
   <depend>diagnostic_msgs</depend>
   <depend>tf2_ros</depend>
+  <depend>l1w_pile_bridge</depend>
 
   <exec_depend>rosidl_default_runtime</exec_depend>
   <exec_depend>launch</exec_depend>

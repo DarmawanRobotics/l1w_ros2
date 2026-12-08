@@ -154,6 +154,95 @@ inline SupplyStatus supply_status(double ros_current_a, std::int32_t percent, do
   return SupplyStatus::kDischarging;
 }
 
+/// With the charging pile bridge up, the pile's charging flag decides CHARGING; FULL and
+/// DISCHARGING still come from the percentage and the current.
+inline SupplyStatus supply_status_with_pile(
+  bool pile_charging, double ros_current_a, std::int32_t percent, double threshold_a)
+{
+  if (pile_charging) {
+    return SupplyStatus::kCharging;
+  }
+  if (percent >= 100 && std::abs(ros_current_a) <= threshold_a) {
+    return SupplyStatus::kFull;
+  }
+  return SupplyStatus::kDischarging;
+}
+
+/// What the pile bridge last said, as the charge tracker needs it.
+struct PileInputs
+{
+  bool bridge_up{false};   ///< a state message from the bridge within pile_timeout
+  bool connected{false};   ///< the pile's Bluetooth link (bridge side)
+  bool charging{false};    ///< the pile's charging pin
+};
+
+/// charge_state of the driver contract (idle, docking, charging, undocking, error) from the dock
+/// and undock calls and the pile's state.
+class ChargeTracker
+{
+public:
+  enum class Phase { kIdle, kDocking, kOnDock, kUndocking, kFailed };
+
+  /// dock called at `now_s`: docking until the pile charges.
+  void dock(double now_s) {go(Phase::kDocking, now_s);}
+  /// undock called at `now_s`: undocking until the pile stops charging and undock_settle_s
+  /// passed.
+  void undock(double now_s) {go(Phase::kUndocking, now_s);}
+  /// Something went wrong (no lying down, a refused command): error until the next dock or undock.
+  void fail(double now_s) {go(Phase::kFailed, now_s);}
+
+  Phase phase() const {return phase_;}
+
+  /// The charge state at `now_s`; error while the bridge or the pile is not there.
+  std::string update(
+    const PileInputs & in, double now_s, double dock_timeout_s, double undock_settle_s,
+    double undock_timeout_s)
+  {
+    if (!in.bridge_up || !in.connected) {
+      return "error";
+    }
+    const double t = now_s - since_s_;
+    switch (phase_) {
+      case Phase::kDocking:
+        if (in.charging) {
+          go(Phase::kOnDock, now_s);
+          return "charging";
+        }
+        if (t > dock_timeout_s) {
+          go(Phase::kFailed, now_s);
+          return "error";
+        }
+        return "docking";
+      case Phase::kOnDock:
+        return in.charging ? "charging" : "idle";
+      case Phase::kUndocking:
+        if (!in.charging && t >= undock_settle_s) {
+          go(Phase::kIdle, now_s);
+          return "idle";
+        }
+        if (in.charging && t > undock_timeout_s) {
+          go(Phase::kFailed, now_s);
+          return "error";
+        }
+        return "undocking";
+      case Phase::kFailed:
+        return "error";
+      default:
+        return in.charging ? "charging" : "idle";
+    }
+  }
+
+private:
+  void go(Phase p, double now_s)
+  {
+    phase_ = p;
+    since_s_ = now_s;
+  }
+
+  Phase phase_{Phase::kIdle};
+  double since_s_{0.0};
+};
+
 /// Row-major 6x6 covariance with `diag` on its diagonal (x, y, z, roll, pitch, yaw).
 inline std::array<double, 36> diagonal_covariance(const std::array<double, 6> & diag)
 {

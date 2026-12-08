@@ -19,6 +19,7 @@ find_package(nav_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(l1w_pile_bridge REQUIRED)  # the pile bridge's UDP protocol (headers only)
 find_package(rosidl_default_generators REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -57,7 +58,8 @@ rosidl_get_typesupport_target(cpp_typesupport_target ${PROJECT_NAME} rosidl_type
 add_executable(l1w_driver_node src/l1w_driver_node.cpp)
 target_include_directories(l1w_driver_node PRIVATE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
-target_link_libraries(l1w_driver_node zsibot_sdk "${cpp_typesupport_target}")
+target_link_libraries(l1w_driver_node zsibot_sdk "${cpp_typesupport_target}"
+  l1w_pile_bridge::l1w_pile_protocol)
 ament_target_dependencies(l1w_driver_node
   rclcpp std_msgs std_srvs geometry_msgs nav_msgs sensor_msgs diagnostic_msgs tf2_ros)
 

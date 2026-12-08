@@ -1,0 +1,17 @@
+<?xml version="1.0"?>
+<?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
+<package format="3">
+  <name>l1w_pile_bridge</name>
+  <version>0.1.0</version>
+  <description>Charging pile bridge of the Genisom L1W: runs on the motion computer, owns the pile's link through the vendor's pile SDK and talks UDP JSON to l1w_driver (plain CMake, no ROS)</description>
+  <maintainer email="darmawandeveloper@gmail.com">Agus Darmawan</maintainer>
+  <license>Apache-2.0</license>
+
+  <buildtool_depend>cmake</buildtool_depend>
+
+  <test_depend>gtest</test_depend>
+
+  <export>
+    <build_type>cmake</build_type>
+  </export>
+</package>

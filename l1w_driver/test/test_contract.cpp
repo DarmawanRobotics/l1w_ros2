@@ -183,6 +183,89 @@ TEST(Battery, SupplyStatusValuesMatchBatteryState)
   EXPECT_EQ(static_cast<int>(l1w_driver::SupplyStatus::kFull), 4);
 }
 
+TEST(Battery, SupplyStatusWithPile)
+{
+  using l1w_driver::SupplyStatus;
+  using l1w_driver::supply_status_with_pile;
+  EXPECT_EQ(supply_status_with_pile(true, -3.0, 40, 0.2), SupplyStatus::kCharging);
+  EXPECT_EQ(supply_status_with_pile(false, 3.0, 40, 0.2), SupplyStatus::kDischarging);
+  EXPECT_EQ(supply_status_with_pile(false, 0.1, 100, 0.2), SupplyStatus::kFull);
+}
+
+namespace
+{
+const l1w_driver::PileInputs kPileIdle{true, true, false};
+const l1w_driver::PileInputs kPileCharging{true, true, true};
+
+std::string charge_state(
+  l1w_driver::ChargeTracker & t, const l1w_driver::PileInputs & in,
+  double now)
+{
+  return t.update(in, now, 60.0, 3.0, 15.0);
+}
+}  // namespace
+
+TEST(ChargeTracker, IdleOrChargingWithoutCalls)
+{
+  l1w_driver::ChargeTracker t;
+  EXPECT_EQ(charge_state(t, kPileIdle, 0.0), "idle");
+  EXPECT_EQ(charge_state(t, kPileCharging, 1.0), "charging");  // put on the pile by hand
+}
+
+TEST(ChargeTracker, ErrorWithoutBridgeOrPile)
+{
+  l1w_driver::ChargeTracker t;
+  EXPECT_EQ(charge_state(t, {false, true, true}, 0.0), "error");
+  EXPECT_EQ(charge_state(t, {true, false, false}, 0.0), "error");
+}
+
+TEST(ChargeTracker, DockThenCharge)
+{
+  l1w_driver::ChargeTracker t;
+  t.dock(10.0);
+  EXPECT_EQ(charge_state(t, kPileIdle, 12.0), "docking");
+  EXPECT_EQ(charge_state(t, kPileCharging, 15.0), "charging");
+  EXPECT_EQ(t.phase(), l1w_driver::ChargeTracker::Phase::kOnDock);
+  EXPECT_EQ(charge_state(t, kPileIdle, 600.0), "idle");  // on the dock, no longer charging
+}
+
+TEST(ChargeTracker, DockTimesOut)
+{
+  l1w_driver::ChargeTracker t;
+  t.dock(0.0);
+  EXPECT_EQ(charge_state(t, kPileIdle, 59.0), "docking");
+  EXPECT_EQ(charge_state(t, kPileIdle, 61.0), "error");
+  EXPECT_EQ(charge_state(t, kPileCharging, 62.0), "error");  // until the next dock or undock
+}
+
+TEST(ChargeTracker, UndockSettlesToIdle)
+{
+  l1w_driver::ChargeTracker t;
+  t.dock(0.0);
+  charge_state(t, kPileCharging, 5.0);
+  t.undock(100.0);
+  EXPECT_EQ(charge_state(t, kPileCharging, 100.5), "undocking");
+  EXPECT_EQ(charge_state(t, kPileIdle, 101.0), "undocking");  // settling
+  EXPECT_EQ(charge_state(t, kPileIdle, 103.0), "idle");
+}
+
+TEST(ChargeTracker, UndockStillChargingIsAnError)
+{
+  l1w_driver::ChargeTracker t;
+  t.undock(0.0);
+  EXPECT_EQ(charge_state(t, kPileCharging, 10.0), "undocking");
+  EXPECT_EQ(charge_state(t, kPileCharging, 16.0), "error");
+}
+
+TEST(ChargeTracker, FailIsErrorUntilTheNextCall)
+{
+  l1w_driver::ChargeTracker t;
+  t.fail(0.0);
+  EXPECT_EQ(charge_state(t, kPileIdle, 1.0), "error");
+  t.undock(2.0);
+  EXPECT_EQ(charge_state(t, kPileIdle, 6.0), "idle");
+}
+
 TEST(OdomCovariance, DiagonalSetAndSymmetric)
 {
   for (const auto & cov : {l1w_driver::odom_pose_covariance(),
