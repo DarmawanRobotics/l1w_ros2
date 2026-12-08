@@ -81,7 +81,18 @@ public:
     sticks_.max.wz = declare_parameter<double>("max_wz", sticks_.full_scale.wz);
     setup_stick_axes();
     cmd_timeout_ = declare_parameter<double>("cmd_timeout", 0.5);
-    state_timeout_ = declare_parameter<double>("state_timeout", 1.0);
+    // no packet from the robot for this long -> link lost; the SDK cannot tell sooner than 5 s
+    state_timeout_ = declare_parameter<double>("state_timeout", kSdkLinkTimeout);
+    if (state_timeout_ < kSdkLinkTimeout) {
+      RCLCPP_WARN(
+        get_logger(), "state_timeout %.1f s: the zsibot SDK reports a lost link after %.1f s "
+        "without a packet, so the link counts as lost after %.1f s", state_timeout_,
+        kSdkLinkTimeout, effective_link_timeout(state_timeout_));
+    }
+    release_to_remote_ = declare_parameter<bool>("release_to_remote_on_exit", true);
+    // the SDK reports no charger state over UDP: charging is read from the battery current
+    charging_sign_ = declare_parameter<int>("charging_current_sign", 1) < 0 ? -1 : 1;
+    charging_threshold_ = declare_parameter<double>("charging_current_threshold", 0.2);
     auto_control_right_ = declare_parameter<bool>("auto_control_right", true);
     control_retry_s_ = declare_parameter<double>("control_right_retry", 1.0);
 
@@ -173,13 +184,26 @@ private:
     return sdk_ready() && link_ok_.load(std::memory_order_acquire);
   }
 
-  /// Send zero, then close the SDK client; a client still waiting for the robot is left to the
-  /// process exit, a destructor that hangs is given up after 1 s.
+  /// Send zero, hand control back to the vendor remote (release_to_remote_on_exit), then close
+  /// the SDK client; a client still waiting for the robot is left to the process exit, a
+  /// destructor that hangs is given up after 1 s. Everything stays within the contract's 2 s.
   void shutdown_sdk()
   {
     if (sdk_ready()) {
       exec_->SetRemote(kZeroSticks, kNoButtons);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let the send thread flush
+      if (release_to_remote_) {
+        if (link_ok()) {
+          // best effort: one request, not confirmed (the robot answers in its function_mode)
+          exec_->SetCmd(zsibot::CmdCode::CMD_REMOTE_CONTROL_RIGHT);
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          RCLCPP_INFO(
+            get_logger(),
+            "shutdown: zero sent, control handed back to the vendor remote");
+        } else {
+          RCLCPP_WARN(get_logger(), "shutdown: no link to the robot, control not handed back");
+        }
+      }
     }
     std::shared_ptr<zsibot::ZsibotExecutor> exec;
     {
@@ -361,19 +385,14 @@ private:
     return exec_->GetFunctionMode() == zsibot::FunctionMode::FM_SDK;
   }
 
-  /// Watch the robot's state: the link is up while the SDK is connected and new state arrived
-  /// within state_timeout. On loss: drop the command, ask for control again after it.
+  /// Watch the link: up while the SDK's IsConnected() (a packet within 5 s) holds, lost after
+  /// effective_link_timeout(state_timeout). On loss: drop the command, ask for control again
+  /// once the robot is back.
   bool update_link()
   {
     const double now = steady_seconds();
-    const bool connected = exec_->IsConnected();
-    if (connected) {
-      const auto q = exec_->GetQuaternion();
-      const auto g = exec_->GetBodyGyro();
-      const auto a = exec_->GetBodyAcc();
-      watchdog_.observe({q[0], q[1], q[2], q[3], g[0], g[1], g[2], a[0], a[1], a[2]}, now);
-    }
-    const bool ok = connected && watchdog_.fresh(now, state_timeout_);
+    link_.observe(exec_->IsConnected(), now);
+    const bool ok = link_.up(now, state_timeout_);
     if (ok != link_ok_.load(std::memory_order_relaxed)) {
       if (ok) {
         RCLCPP_INFO(
@@ -381,8 +400,8 @@ private:
           function_mode_name(exec_->GetFunctionMode()));
       } else {
         RCLCPP_ERROR(
-          get_logger(), "no state from the robot for %.1f s: commanding zero, reconnecting",
-          state_timeout_);
+          get_logger(), "no packet from the robot for %.1f s: commanding zero, reconnecting",
+          effective_link_timeout(state_timeout_));
         {
           std::lock_guard<std::mutex> lk(cmd_mtx_);
           have_cmd_ = false;
@@ -655,11 +674,12 @@ private:
     sensor_msgs::msg::BatteryState bs;
     bs.header.stamp = get_clock()->now();
     bs.voltage = b.volt;
-    bs.current = b.current;
+    const double current = ros_battery_current(b.current, charging_sign_);
+    bs.current = static_cast<float>(current);  // ROS convention: positive while charging
     bs.temperature = b.temp;
     bs.percentage = battery_fraction(b.power);  // the SDK reports 0..100
-    // the SDK does not say whether the battery charges; the L1W has no dock
-    bs.power_supply_status = sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_UNKNOWN;
+    bs.power_supply_status =
+      static_cast<uint8_t>(supply_status(current, b.power, charging_threshold_));
     bs.power_supply_technology = sensor_msgs::msg::BatteryState::POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
     bs.present = true;
     battery_pub_->publish(bs);
@@ -686,8 +706,11 @@ private:
   std::shared_ptr<zsibot::ZsibotExecutor> exec_;
   std::atomic<bool> sdk_ready_{false};
   std::atomic<bool> link_ok_{false};
-  StateWatchdog watchdog_;
-  double state_timeout_{1.0};
+  LinkMonitor link_;
+  double state_timeout_{kSdkLinkTimeout};
+  bool release_to_remote_{true};
+  int charging_sign_{1};
+  double charging_threshold_{0.2};
   std::string diag_name_;
 
   std::string odom_frame_;

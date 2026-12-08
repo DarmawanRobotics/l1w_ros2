@@ -16,11 +16,19 @@ The driver follows the Dharma robot driver contract v1.
   `stick_max_*` scaling; by default equal to `stick_max_*`.
 - `l1w_driver`: `publish_tf` (default `false`) broadcasts `odom` → `base_link` from the SDK
   odometry; `imu_frame` (default `base_link`) names the frame of `imu`.
-- `l1w_driver`: `state_timeout` (default 1 s): with no new state from the robot for that long the
+- `l1w_driver`: `state_timeout` (default 5 s): with no packet from the robot for that long the
   link counts as lost: zero command, diagnostics ERROR, control requested again once the robot is
-  back.
+  back. The link comes from the SDK's `IsConnected()`, which cannot tell sooner than 5 s.
+- `l1w_driver`: `battery` `power_supply_status` from the battery current: CHARGING above
+  `charging_current_threshold` (0.2 A) into the battery, FULL at 100 % with about no current,
+  DISCHARGING otherwise; `charging_current_sign` (default +1) is the sign of the SDK's current
+  while charging. `current` is published positive while charging.
+- README: a Charging section: what the charging pile needs and a design for an RK3588S-side
+  bridge that would give the driver `charge_state`, `dock` and `undock`.
+- `l1w_driver`: `release_to_remote_on_exit` (default `true`): on shutdown, after the zero
+  command, one request hands control back to the vendor remote (best effort, logged).
 - `l1w_driver`: unit tests (gtest) of the contract logic: clamp and stick mapping, diagnostics
-  levels, link watchdog, battery fraction, odometry covariances.
+  levels, link monitor, battery fraction, odometry covariances.
 - CI: the driver without a robot must publish `l1w/driver` diagnostics (connected false, ERROR),
   offer `control_right` and stop within 2 s of SIGINT.
 
@@ -34,15 +42,30 @@ The driver follows the Dharma robot driver contract v1.
   robot: services and diagnostics (connected false) are up at once, the state topics once the
   robot answers. Commands and `set_wifi` answer `rejected: no link to the robot` meanwhile.
 - `l1w_driver`: `odom` carries pose and twist covariances and the full body angular velocity.
-- `l1w_driver`: `battery` sets `power_supply_status` (unknown: the SDK does not report charging)
-  and `percentage` NaN when the SDK's value is outside 0..100.
-- `l1w_driver`: on SIGINT or SIGTERM the driver sends zero and closes the SDK within 2 s.
+- `l1w_driver`: `battery` `percentage` is NaN when the SDK's value is outside 0..100.
+- `l1w_driver`: on SIGINT or SIGTERM the driver sends zero, hands control back to the vendor
+  remote and closes the SDK within 2 s.
 - README: the robot runs Dharma with the config folder `dharma_robots/l1w`; the Pashupati section
   is replaced by a Dharma one and a driver contract section.
 
 ### Deprecated
 
 - `l1w_driver`: `sdk_control_right`, an alias of `control_right`.
+
+### Known gaps
+
+- `l1w_driver`: a lost link shows after 5 s, not the contract's 1 s. The zsibot SDK's only
+  liveness signal is `IsConnected()` (a packet within 5 s, hard-coded in `libzsibot.a`; no
+  receive time, sequence or callback), and the protocol leaves no room for a second heartbeat
+  socket next to the SDK's.
+- `l1w_driver`: the charging status comes from the sign of the battery current; the default
+  `charging_current_sign` (+1) is not yet verified on the robot. Neither the zsibot UDP SDK nor
+  the vendor's ROS stack carries a charger state (the BMS `work_state` stays in shared memory on
+  the RK3588S).
+- `l1w_driver`: no `charge_state`, `dock` or `undock`. The charging pile talks Bluetooth
+  (MAVLink) to the RK3588S's `/dev/ttyUSB0` only, and charges only after the dog sends
+  `dog_lying_down` from there; the RK3588S-side bridge in the README's Charging section is the
+  planned way in. It needs the vendor's `charge_pile_xg_lib_v1.0.3b.zip`.
 
 ## [0.1.0]
 

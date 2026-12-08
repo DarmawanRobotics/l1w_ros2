@@ -108,33 +108,42 @@ TEST(Diagnostics, StatusName)
   EXPECT_EQ(l1w_driver::diagnostic_name(""), "driver");
 }
 
-TEST(StateWatchdog, StaleWithoutSamples)
+TEST(LinkMonitor, DownBeforeTheFirstPacket)
 {
-  l1w_driver::StateWatchdog w;
-  EXPECT_FALSE(w.fresh(0.0, 1.0));
+  l1w_driver::LinkMonitor m;
+  m.observe(false, 0.0);
+  EXPECT_FALSE(m.up(0.0, 5.0));
 }
 
-TEST(StateWatchdog, FreshWhileSamplesChange)
+TEST(LinkMonitor, FollowsIsConnectedAtTheSdkTimeout)
 {
-  l1w_driver::StateWatchdog w;
-  l1w_driver::StateWatchdog::Sample s{};
-  w.observe(s, 0.0);
-  EXPECT_TRUE(w.fresh(0.5, 1.0));
-  s[4] = 0.01F;
-  w.observe(s, 0.9);
-  EXPECT_TRUE(w.fresh(1.5, 1.0));
+  l1w_driver::LinkMonitor m;
+  m.observe(true, 10.0);
+  EXPECT_TRUE(m.up(10.0, 5.0));
+  m.observe(false, 10.02);  // IsConnected() false: 5 s without a packet already
+  EXPECT_FALSE(m.up(10.02, 5.0));
+  m.observe(true, 20.0);  // the robot is back
+  EXPECT_TRUE(m.up(20.0, 5.0));
 }
 
-TEST(StateWatchdog, StaleWhenTheSampleRepeats)
+TEST(LinkMonitor, ShorterStateTimeoutCannotBeatTheSdk)
 {
-  l1w_driver::StateWatchdog w;
-  const l1w_driver::StateWatchdog::Sample s{1.0F};
-  w.observe(s, 0.0);
-  w.observe(s, 0.5);
-  w.observe(s, 0.99);
-  EXPECT_TRUE(w.fresh(0.99, 1.0));
-  w.observe(s, 1.0);
-  EXPECT_FALSE(w.fresh(1.0, 1.0));
+  l1w_driver::LinkMonitor m;
+  m.observe(true, 0.0);
+  m.observe(true, 3.0);  // IsConnected() stays true for 5 s after a packet
+  EXPECT_TRUE(m.up(3.0, 1.0));
+  EXPECT_DOUBLE_EQ(l1w_driver::effective_link_timeout(1.0), 5.0);
+}
+
+TEST(LinkMonitor, LongerStateTimeoutWaitsTheRest)
+{
+  l1w_driver::LinkMonitor m;
+  m.observe(true, 0.0);  // IsConnected() turns false at 0.02: last packet at about -4.98
+  m.observe(false, 0.02);
+  EXPECT_TRUE(m.up(0.02, 8.0));
+  EXPECT_TRUE(m.up(2.9, 8.0));
+  EXPECT_FALSE(m.up(3.1, 8.0));
+  EXPECT_DOUBLE_EQ(l1w_driver::effective_link_timeout(8.0), 8.0);
 }
 
 TEST(Battery, FractionFromPercent)
@@ -144,6 +153,34 @@ TEST(Battery, FractionFromPercent)
   EXPECT_FLOAT_EQ(l1w_driver::battery_fraction(100), 1.0F);
   EXPECT_TRUE(std::isnan(l1w_driver::battery_fraction(-1)));
   EXPECT_TRUE(std::isnan(l1w_driver::battery_fraction(101)));
+}
+
+TEST(Battery, RosCurrentSign)
+{
+  EXPECT_DOUBLE_EQ(l1w_driver::ros_battery_current(2.0, 1), 2.0);
+  EXPECT_DOUBLE_EQ(l1w_driver::ros_battery_current(2.0, -1), -2.0);
+  EXPECT_DOUBLE_EQ(l1w_driver::ros_battery_current(-1.5, -1), 1.5);
+}
+
+TEST(Battery, SupplyStatusFromCurrent)
+{
+  using l1w_driver::SupplyStatus;
+  using l1w_driver::supply_status;
+  EXPECT_EQ(supply_status(3.0, 50, 0.2), SupplyStatus::kCharging);
+  EXPECT_EQ(supply_status(0.3, 100, 0.2), SupplyStatus::kCharging);
+  EXPECT_EQ(supply_status(0.1, 100, 0.2), SupplyStatus::kFull);
+  EXPECT_EQ(supply_status(-0.1, 100, 0.2), SupplyStatus::kFull);
+  EXPECT_EQ(supply_status(-4.0, 100, 0.2), SupplyStatus::kDischarging);
+  EXPECT_EQ(supply_status(0.1, 99, 0.2), SupplyStatus::kDischarging);
+  EXPECT_EQ(supply_status(-2.0, 40, 0.2), SupplyStatus::kDischarging);
+}
+
+TEST(Battery, SupplyStatusValuesMatchBatteryState)
+{
+  // sensor_msgs/BatteryState: CHARGING 1, DISCHARGING 2, FULL 4
+  EXPECT_EQ(static_cast<int>(l1w_driver::SupplyStatus::kCharging), 1);
+  EXPECT_EQ(static_cast<int>(l1w_driver::SupplyStatus::kDischarging), 2);
+  EXPECT_EQ(static_cast<int>(l1w_driver::SupplyStatus::kFull), 4);
 }
 
 TEST(OdomCovariance, DiagonalSetAndSymmetric)

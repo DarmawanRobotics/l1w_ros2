@@ -46,8 +46,9 @@ robot command.
   gears, emergency stop, control right.
 - Takes motion control from the vendor remote when it connects. The remote can take it back at
   any time, and `control_right` returns it to the driver.
-- Starts without the robot and waits for it; no state for `state_timeout` (1 s) counts as a lost
-  link: zero command, diagnostics ERROR, control requested again when the robot is back.
+- Starts without the robot and waits for it; no packet from the robot for `state_timeout`
+  (5 s) counts as a lost link: zero command, diagnostics ERROR, control requested again when the
+  robot is back.
 
 **Description** (`l1w_description`)
 - xacro URDF from the SolidWorks export: 16 joints (abad, hip, knee, wheel per leg) with meshes.
@@ -160,7 +161,7 @@ Relative to the namespace (default `l1w`).
 | `odom`, `odom/world_velocity` | `nav_msgs/Odometry`, `geometry_msgs/Vector3Stamped` | SDK odometry with covariances; TF only with `publish_tf` |
 | `joint_states` | `sensor_msgs/JointState` | 16 joints, names match the URDF |
 | `motor_temperature` | `std_msgs/Float32MultiArray` | 16 motors |
-| `battery` | `sensor_msgs/BatteryState` | 1 Hz, `percentage` 0..1 |
+| `battery` | `sensor_msgs/BatteryState` | 1 Hz, `percentage` 0..1, `current` positive while charging, `power_supply_status` CHARGING / FULL / DISCHARGING from the current |
 | `diagnostics` | `diagnostic_msgs/DiagnosticArray` | 1 Hz, status `<ns>/driver`: the contract keys, then modes, versions, speed, Wi-Fi |
 | `<command>` (srv) | `std_srvs/Trigger` | `stand_up`, `sit_down`, `move_mode`, `balance_stand_mode`, `lock_mode`, `emergency_stop`, `slow_speed`, `normal_speed`, `fast_speed`, `crawl_forward`, `climbing_high_platform`, `hand_stand`, `unload_squat`, `enter_lab_mode`, `exit_lab_mode`, `enter_entertainment_mode`, `exit_entertainment_mode`, `control_right`, `*_control_right` |
 | `set_wifi` (srv) | `l1w_driver/srv/SetWifi` | the result shows in `diagnostics` |
@@ -179,7 +180,9 @@ Relative to the namespace (default `l1w`).
 | `stick_yaw_axis`, `stick_lateral_axis` | `2`, `1` | joystick channels of turning and strafing (the SDK documentation has them the other way round) |
 | `stick_invert_yaw`, `stick_invert_lateral` | `false` | true when the robot turns or strafes the wrong way |
 | `cmd_timeout` | `0.5` | s without `cmd_vel` before the sticks return to zero |
-| `state_timeout` | `1.0` | s without new robot state before the link counts as lost |
+| `charging_current_sign`, `charging_current_threshold` | `1`, `0.2` | sign of the SDK's battery current while charging (verify on the robot) and the A below which 100 % counts as FULL; `battery` `power_supply_status` comes from them |
+| `release_to_remote_on_exit` | `true` | on shutdown, after the zero command, hand control back to the vendor remote (one request, best effort) |
+| `state_timeout` | `5.0` | s without a packet from the robot before the link counts as lost; the SDK cannot tell sooner than 5 s, so a smaller value acts as 5 |
 | `auto_control_right` | `true` | request SDK control on connect until the robot confirms it |
 | `control_right_retry` | `1.0` | s between those requests |
 | `odom_frame`, `base_frame` | `odom`, `base_link` | frames of the odometry message |
@@ -222,9 +225,65 @@ interface of its driver contract v1, relative to the namespace (`robot.driver.na
 | others (srv) | `std_srvs/Trigger` | robot-specific: gaits, speed gears, `sdk_control_right` (alias of `control_right`), `remote_control_right`, ... |
 
 Every service answers `success: false` with the reason (no link, no control). The driver starts
-without the robot and waits for it; with no state for 1 s it commands zero, reports ERROR and
-reconnects by itself; on SIGINT or SIGTERM it sends zero and exits within 2 s. The L1W has no
-auto-charge, so there is no `charge_state`, `dock` or `undock`.
+without the robot and waits for it; with no packet from the robot for 5 s it commands zero,
+reports ERROR and reconnects by itself; on SIGINT or SIGTERM it sends zero, hands control back
+to the vendor remote (`release_to_remote_on_exit`) and exits within 2 s. `charge_state`, `dock`
+and `undock` are not offered yet: the charging pile is out of the driver's reach (see
+[Charging](#charging)).
+
+**Deviation: link loss after 5 s, not 1 s.** The zsibot SDK's only liveness signal is
+`IsConnected()`: true while a packet of any type arrived within 5 s, a timeout hard-coded in
+`libzsibot.a`. It exposes no receive time, sequence or callback. A driver-side heartbeat would
+need a second UDP socket on the SDK's ports, which the protocol does not provide for (the SDK
+already binds the state port, and a second heartbeat sender would be a second client). So the
+driver uses `IsConnected()`, and a lost link shows after 5 s.
+
+## Charging
+
+The L1W has a charging pile, but nothing of it reaches the Jetson today:
+
+- The pile talks Bluetooth to the motion computer (RK3588S, `/dev/ttyUSB0`), MAVLink every
+  100 ms: charging-pin status (0 not charging, 1 charging), the negative and positive electrode
+  contacts, the QR `tag_id`, the fill light. The vendor's platform process (`arc_platform`)
+  holds that port.
+- The pile charges only after the dog sends `dog_lying_down`; `dog_returning` switches its
+  power off and its QR fill lights on (back to unknown after 5 min without `dog_lying_down`);
+  `dog_status_unknown` switches lights and power off. The vendor sends these with the scripts
+  and the SDK library of `charge_pile_xg_lib_v1.0.3b.zip` (pile hardware V1.1), run on the
+  RK3588S; a running script stops the platform's own use of the port.
+- The zsibot UDP SDK has none of it: no charge command, and its battery state is current,
+  error, percentage, temperature and voltage only. The BMS `work_state` (charging, charger
+  inserted) is in shared memory on the RK3588S (`lowlevel.h`, `/bms_shm`), not on the network.
+  The vendor's navigation stack (roamerx) publishes `/battery_status` with the status UNKNOWN.
+
+So the driver reports `battery` `power_supply_status` from the sign of the battery current
+(`charging_current_sign`, to verify on the robot) and offers no `charge_state`, `dock` or
+`undock`: a current sign alone cannot tell docking from charging, and the pile needs commands
+only the RK3588S can send.
+
+**Design: a pile bridge on the RK3588S.** A small process on the motion computer, built on the
+vendor's pile SDK library, owns `/dev/ttyUSB0` in place of the platform's pile handling and
+talks to the Jetson over UDP JSON on the robot network (like the zsibot SDK, its own port):
+
+- out, 10 Hz: `{"type": "pile", "charging": 0|1, "contact_neg": 0|1, "contact_pos": 0|1,
+  "tag_id": n, "light": 0|1, "connected": true|false}`;
+- in: `{"type": "pile_cmd", "state": "returning" | "lying_down" | "unknown"}`, repeated by the
+  bridge to the pile until the next command.
+
+The driver would then, behind a `charge_pile_bridge` parameter (default off):
+
+- publish `charge_state` (latched): `docking` after `dock` until the pile charges, `charging`
+  while the charging pin is 1 and both contacts close, `undocking` after `undock` until the dog
+  stands, `idle` otherwise, `error` on a lost bridge or a pile that does not charge within a
+  timeout after `lying_down`;
+- `dock`: send `returning` (the pile lights its tag), Dharma docks on the tag with its own
+  docking, then the driver sits the dog down and sends `lying_down`;
+- `undock`: send `unknown` (the pile cuts power), then stand the dog up;
+- set `battery` `power_supply_status` from the charging pin instead of the current sign.
+
+Still needed from the vendor or the robot: `charge_pile_xg_lib_v1.0.3b.zip` (not in this
+repository), whether `arc_platform` may give up `/dev/ttyUSB0` while it runs the motion stack,
+and the pile's MAVLink message definition.
 
 ## Dharma
 
