@@ -1,7 +1,9 @@
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -38,6 +40,13 @@ using DiagStatus = diagnostic_msgs::msg::DiagnosticStatus;
 namespace
 {
 const std::array<float, 14> kNoButtons{};
+const std::array<float, 4> kZeroSticks{};
+
+/// Seconds on the steady clock.
+double steady_seconds()
+{
+  return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
 
 /// Default joint names in SDK order: legs [LF, RF, LR, RR] x joints [abad, hip, knee, foot].
 std::vector<std::string> default_joint_names()
@@ -55,7 +64,7 @@ std::vector<std::string> default_joint_names()
 class L1wDriverNode : public rclcpp::Node
 {
 public:
-  /// Declare parameters, connect to the SDK and set up all ROS interfaces.
+  /// Declare parameters, set up all ROS interfaces and connect to the SDK in the background.
   L1wDriverNode()
   : Node("l1w_driver_node")
   {
@@ -72,6 +81,7 @@ public:
     sticks_.max.wz = declare_parameter<double>("max_wz", sticks_.full_scale.wz);
     setup_stick_axes();
     cmd_timeout_ = declare_parameter<double>("cmd_timeout", 0.5);
+    state_timeout_ = declare_parameter<double>("state_timeout", 1.0);
     auto_control_right_ = declare_parameter<bool>("auto_control_right", true);
     control_retry_s_ = declare_parameter<double>("control_right_retry", 1.0);
 
@@ -92,9 +102,7 @@ public:
       joint_names_ = default_joint_names();
     }
 
-    exec_ = std::make_unique<zsibot::ZsibotExecutor>(
-      zsibot::Role::ROLE_SDK, ip, static_cast<uint32_t>(send_port),
-      static_cast<uint32_t>(recv_port));
+    diag_name_ = diagnostic_name(get_namespace());
 
     main_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     estop_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
@@ -108,21 +116,101 @@ public:
     fast_timer_ = make_timer(fast_rate, [this] {publish_fast();});
     slow_timer_ = make_timer(slow_rate, [this] {publish_slow();});
 
+    start_connect(ip, static_cast<uint32_t>(send_port), static_cast<uint32_t>(recv_port));
     RCLCPP_INFO(
-      get_logger(), "l1w_driver -> %s:%d (recv :%d)", ip.c_str(),
+      get_logger(), "l1w_driver -> %s:%d (recv :%d), waiting for the robot", ip.c_str(),
       static_cast<int>(send_port), static_cast<int>(recv_port));
   }
 
-  /// Zero the joystick before shutdown so the robot stops.
+  /// Zero the joystick and close the SDK, within the contract's 2 s.
   ~L1wDriverNode() override
   {
-    if (exec_ && exec_->IsConnected()) {
-      exec_->SetRemote({0.F, 0.F, 0.F, 0.F}, kNoButtons);
-      std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let the send thread flush
-    }
+    shutdown_sdk();
   }
 
 private:
+  /// Create the SDK client on its own thread: its constructor blocks until the motion computer
+  /// answers ("model is empty, please wait.."), so the node publishes diagnostics meanwhile.
+  void start_connect(const std::string & ip, uint32_t send_port, uint32_t recv_port)
+  {
+    auto slot = slot_;
+    connect_thread_ = std::thread(
+      [slot, ip, send_port, recv_port] {
+        auto exec = std::make_shared<zsibot::ZsibotExecutor>(
+          zsibot::Role::ROLE_SDK, ip, send_port, recv_port);
+        std::lock_guard<std::mutex> lk(slot->mtx);
+        slot->exec = std::move(exec);
+      });
+  }
+
+  /// Take the SDK client once the connect thread has made it; true when there is one.
+  bool adopt_sdk()
+  {
+    if (sdk_ready()) {
+      return true;
+    }
+    {
+      std::lock_guard<std::mutex> lk(slot_->mtx);
+      if (!slot_->exec) {
+        return false;
+      }
+      exec_ = slot_->exec;
+    }
+    sdk_ready_.store(true, std::memory_order_release);
+    RCLCPP_INFO(get_logger(), "robot answered: %s", model_name(exec_->GetModel()));
+    return true;
+  }
+
+  /// True once the SDK client exists; exec_ is set before and never changes after.
+  bool sdk_ready() const
+  {
+    return sdk_ready_.load(std::memory_order_acquire);
+  }
+
+  /// True while the robot sends state (link_ok_ from the control loop).
+  bool link_ok() const
+  {
+    return sdk_ready() && link_ok_.load(std::memory_order_acquire);
+  }
+
+  /// Send zero, then close the SDK client; a client still waiting for the robot is left to the
+  /// process exit, a destructor that hangs is given up after 1 s.
+  void shutdown_sdk()
+  {
+    if (sdk_ready()) {
+      exec_->SetRemote(kZeroSticks, kNoButtons);
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let the send thread flush
+    }
+    std::shared_ptr<zsibot::ZsibotExecutor> exec;
+    {
+      std::lock_guard<std::mutex> lk(slot_->mtx);
+      exec = std::move(slot_->exec);
+    }
+    if (connect_thread_.joinable()) {
+      if (exec) {
+        connect_thread_.join();  // done: it set the client
+      } else {
+        connect_thread_.detach();  // still in the SDK constructor, which cannot be interrupted
+      }
+    }
+    exec_.reset();
+    if (!exec) {
+      return;
+    }
+    std::promise<void> closed;
+    auto closed_future = closed.get_future();
+    std::thread closer(
+      [exec = std::move(exec), closed = std::move(closed)]() mutable {
+        exec.reset();
+        closed.set_value();
+      });
+    if (closed_future.wait_for(std::chrono::seconds(1)) == std::future_status::ready) {
+      closer.join();
+    } else {
+      closer.detach();
+    }
+  }
+
   /// Create a wall timer at `rate_hz` in the main callback group.
   rclcpp::TimerBase::SharedPtr make_timer(double rate_hz, std::function<void()> cb)
   {
@@ -215,9 +303,9 @@ private:
     set_wifi_srv_ = create_service<SetWifi>(
       "set_wifi",
       [this](const std::shared_ptr<SetWifi::Request> req, std::shared_ptr<SetWifi::Response> res) {
-        if (!exec_->IsConnected()) {
+        if (!link_ok()) {
           res->success = false;
-          res->message = "not connected";
+          res->message = "rejected: no link to the robot";
           return;
         }
         zsibot::WifiInfo info;
@@ -240,9 +328,9 @@ private:
       res_msg = "rejected: unknown command";
       return false;
     }
-    if (!exec_->IsConnected()) {
-      RCLCPP_WARN(get_logger(), "robot not connected, dropping '%s'", name.c_str());
-      res_msg = "rejected: not connected";
+    if (!link_ok()) {
+      RCLCPP_WARN(get_logger(), "no link to the robot, dropping '%s'", name.c_str());
+      res_msg = "rejected: no link to the robot";
       return false;
     }
     const bool is_estop = (name == "emergency_stop");
@@ -273,26 +361,44 @@ private:
     return exec_->GetFunctionMode() == zsibot::FunctionMode::FM_SDK;
   }
 
+  /// Watch the robot's state: the link is up while the SDK is connected and new state arrived
+  /// within state_timeout. On loss: drop the command, ask for control again after it.
+  bool update_link()
+  {
+    const double now = steady_seconds();
+    const bool connected = exec_->IsConnected();
+    if (connected) {
+      const auto q = exec_->GetQuaternion();
+      const auto g = exec_->GetBodyGyro();
+      const auto a = exec_->GetBodyAcc();
+      watchdog_.observe({q[0], q[1], q[2], q[3], g[0], g[1], g[2], a[0], a[1], a[2]}, now);
+    }
+    const bool ok = connected && watchdog_.fresh(now, state_timeout_);
+    if (ok != link_ok_.load(std::memory_order_relaxed)) {
+      if (ok) {
+        RCLCPP_INFO(
+          get_logger(), "link to the robot up, function_mode=%s",
+          function_mode_name(exec_->GetFunctionMode()));
+      } else {
+        RCLCPP_ERROR(
+          get_logger(), "no state from the robot for %.1f s: commanding zero, reconnecting",
+          state_timeout_);
+        {
+          std::lock_guard<std::mutex> lk(cmd_mtx_);
+          have_cmd_ = false;
+        }
+        control_requested_ = false;
+        control_confirmed_ = false;
+      }
+      link_ok_.store(ok, std::memory_order_release);
+    }
+    return ok;
+  }
+
   /// Request SDK control once per connection; retry until the robot confirms, then stop so the
   /// handheld remote can still take over.
   void ensure_control_right()
   {
-    const bool connected = exec_->IsConnected();
-    if (!connected) {
-      if (was_connected_) {
-        RCLCPP_WARN(get_logger(), "robot disconnected");
-      }
-      was_connected_ = false;
-      control_requested_ = false;
-      control_confirmed_ = false;
-      return;
-    }
-    if (!was_connected_) {
-      RCLCPP_INFO(
-        get_logger(), "robot connected, function_mode=%s",
-        function_mode_name(exec_->GetFunctionMode()));
-      was_connected_ = true;
-    }
     if (has_sdk_control()) {
       if (!control_confirmed_) {
         RCLCPP_INFO(get_logger(), "SDK control right confirmed");
@@ -321,11 +427,18 @@ private:
     }
   }
 
-  /// Forward the latest cmd_vel as joystick input; send zero when it is stale.
+  /// Forward the latest cmd_vel as joystick input; send zero when it is stale or the link lost.
   void control_loop()
   {
+    if (!adopt_sdk()) {
+      return;
+    }
+    if (!update_link()) {
+      exec_->SetRemote(kZeroSticks, kNoButtons);
+      return;
+    }
     ensure_control_right();
-    if (!exec_->IsConnected() || !has_sdk_control()) {
+    if (!has_sdk_control()) {
       return;
     }
     std::array<float, 4> joy{0.F, 0.F, 0.F, 0.F};  // [forward, see setup_stick_axes, head]
@@ -343,7 +456,7 @@ private:
   /// Publish high-rate state: IMU, odometry, joints and motor temperatures.
   void publish_fast()
   {
-    if (!exec_->IsConnected()) {
+    if (!link_ok()) {
       return;
     }
     const auto stamp = get_clock()->now();
@@ -461,18 +574,44 @@ private:
     joint_pub_->publish(js);
   }
 
-  /// Publish low-rate state: diagnostics and battery.
+  /// Publish low-rate state: diagnostics (always, also without the robot) and battery.
   void publish_slow()
   {
-    DiagStatus st;
-    st.name = "l1w_driver";
-    const bool connected = exec_->IsConnected();
-    add_kv(st, "connected", connected ? "true" : "false");
+    const bool connected = link_ok();
+    bool control_held = false;
+    std::string mode;
+    std::string model;
+    std::string firmware;
+    std::vector<zsibot::FaultInfo> faults;
+    if (sdk_ready()) {
+      control_held = connected && has_sdk_control();
+      mode = std::string(function_mode_name(exec_->GetFunctionMode())) + "/" +
+        control_mode_name(exec_->GetControlMode());
+      model = model_name(exec_->GetModel());
+      const auto ver = exec_->GetVersion();
+      firmware = "mc " + ver.mc_version + ", task " + ver.dog_task_version;
+      if (connected) {
+        faults = exec_->GetFaultInfo();
+      }
+    }
+    std::string fault_text;
+    for (const auto & f : faults) {
+      fault_text += (fault_text.empty() ? "" : "; ") + f.module + "/" + f.submodule +
+        " code=" + std::to_string(f.error_code) + " [" + f.level + "] " + f.info;
+    }
 
-    if (!connected) {
-      st.level = DiagStatus::ERROR;
-      st.message = "disconnected";
-    } else {
+    // Dharma driver contract v1: one status <ns>/driver with these keys first
+    DiagStatus st;
+    st.name = diag_name_;
+    st.level = static_cast<uint8_t>(driver_level(connected, control_held, !faults.empty()));
+    st.message = driver_message(connected, control_held, faults.size());
+    add_kv(st, "connected", connected ? "true" : "false");
+    add_kv(st, "control", control_held ? "held" : "not held");
+    add_kv(st, "mode", mode);
+    add_kv(st, "faults", fault_text);
+    add_kv(st, "model", model);
+    add_kv(st, "firmware", firmware);
+    if (connected) {
       fill_diagnostics(st);
       publish_battery(st);
     }
@@ -483,12 +622,11 @@ private:
     diag_pub_->publish(arr);
   }
 
-  /// Fill robot mode, version, speed, wifi and fault info into a diagnostic status.
+  /// Add the robot's modes, versions, speed and Wi-Fi to a diagnostic status.
   void fill_diagnostics(DiagStatus & st)
   {
     const auto ver = exec_->GetVersion();
     const auto speed = exec_->GetSpeed();
-    const auto faults = exec_->GetFaultInfo();
     const auto wifi_ok = exec_->GetWifiResutlf();  // sic, SDK typo
 
     st.hardware_id = exec_->GetSn();
@@ -499,7 +637,6 @@ private:
     add_kv(st, "motion_mode", motion_mode_name(exec_->GetMotionMode()));
     add_kv(st, "motion_type", std::to_string(static_cast<int>(exec_->GetMotionType())));
     add_kv(st, "speed_level", speed_level_name(exec_->GetSpeedLevel()));
-    add_kv(st, "model", model_name(exec_->GetModel()));
     add_kv(st, "mc_version", ver.mc_version);
     add_kv(st, "dog_task_version", ver.dog_task_version);
     add_kv(st, "temperature_c", std::to_string(exec_->GetTemperature()));
@@ -509,16 +646,6 @@ private:
     add_kv(st, "head_angle", std::to_string(speed.angle));
     add_kv(st, "wifi_result_received", exec_->IsRecvWifiResult() ? "true" : "false");
     add_kv(st, "wifi_result_ok", wifi_ok.has_value() ? (*wifi_ok ? "true" : "false") : "n/a");
-
-    for (size_t i = 0; i < faults.size(); ++i) {
-      const auto & f = faults[i];
-      add_kv(
-        st, "fault_" + std::to_string(i),
-        f.module + "/" + f.submodule + " code=" + std::to_string(f.error_code) +
-        " [" + f.level + "] " + f.info);
-    }
-    st.level = faults.empty() ? DiagStatus::OK : DiagStatus::WARN;
-    st.message = faults.empty() ? "ok" : std::to_string(faults.size()) + " fault(s)";
   }
 
   /// Publish battery state and append its error code to diagnostics.
@@ -548,7 +675,20 @@ private:
     st.values.push_back(kv);
   }
 
-  std::unique_ptr<zsibot::ZsibotExecutor> exec_;
+  /// The SDK client, handed over by the connect thread.
+  struct SdkSlot
+  {
+    std::mutex mtx;
+    std::shared_ptr<zsibot::ZsibotExecutor> exec;
+  };
+  std::shared_ptr<SdkSlot> slot_{std::make_shared<SdkSlot>()};
+  std::thread connect_thread_;
+  std::shared_ptr<zsibot::ZsibotExecutor> exec_;
+  std::atomic<bool> sdk_ready_{false};
+  std::atomic<bool> link_ok_{false};
+  StateWatchdog watchdog_;
+  double state_timeout_{1.0};
+  std::string diag_name_;
 
   std::string odom_frame_;
   std::string base_frame_;
@@ -559,7 +699,6 @@ private:
   double cmd_timeout_{0.5};
   bool auto_control_right_{true};
   double control_retry_s_{1.0};
-  bool was_connected_{false};
   bool control_requested_{false};
   bool control_confirmed_{false};
   Clock::time_point last_right_req_{};
@@ -599,7 +738,9 @@ int main(int argc, char ** argv)
   auto node = std::make_shared<l1w_driver::L1wDriverNode>();
   rclcpp::executors::MultiThreadedExecutor executor(rclcpp::ExecutorOptions(), 2);
   executor.add_node(node);
-  executor.spin();
+  executor.spin();  // until SIGINT / SIGTERM
+  executor.remove_node(node);
+  node.reset();  // zero command and close the SDK while logging still works
   rclcpp::shutdown();
   return 0;
 }

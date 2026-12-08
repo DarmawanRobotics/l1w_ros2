@@ -72,6 +72,71 @@ TEST(VelocityToSticks, SwappedAndInvertedChannels)
   EXPECT_FLOAT_EQ(joy[2], 1.0F);
 }
 
+TEST(Diagnostics, Levels)
+{
+  using l1w_driver::DiagLevel;
+  using l1w_driver::driver_level;
+  EXPECT_EQ(driver_level(false, false, false), DiagLevel::kError);
+  EXPECT_EQ(driver_level(false, true, false), DiagLevel::kError);
+  EXPECT_EQ(driver_level(true, true, true), DiagLevel::kError);
+  EXPECT_EQ(driver_level(true, false, true), DiagLevel::kError);
+  EXPECT_EQ(driver_level(true, false, false), DiagLevel::kWarn);
+  EXPECT_EQ(driver_level(true, true, false), DiagLevel::kOk);
+}
+
+TEST(Diagnostics, LevelValuesMatchDiagnosticStatus)
+{
+  // diagnostic_msgs/DiagnosticStatus: OK 0, WARN 1, ERROR 2
+  EXPECT_EQ(static_cast<int>(l1w_driver::DiagLevel::kOk), 0);
+  EXPECT_EQ(static_cast<int>(l1w_driver::DiagLevel::kWarn), 1);
+  EXPECT_EQ(static_cast<int>(l1w_driver::DiagLevel::kError), 2);
+}
+
+TEST(Diagnostics, Messages)
+{
+  EXPECT_EQ(l1w_driver::driver_message(false, true, 3), "no link to the robot");
+  EXPECT_EQ(l1w_driver::driver_message(true, true, 2), "2 fault(s)");
+  EXPECT_EQ(l1w_driver::driver_message(true, false, 0), "control not held");
+  EXPECT_EQ(l1w_driver::driver_message(true, true, 0), "ok");
+}
+
+TEST(Diagnostics, StatusName)
+{
+  EXPECT_EQ(l1w_driver::diagnostic_name("/l1w"), "l1w/driver");
+  EXPECT_EQ(l1w_driver::diagnostic_name("/robots/l1w/"), "robots/l1w/driver");
+  EXPECT_EQ(l1w_driver::diagnostic_name("/"), "driver");
+  EXPECT_EQ(l1w_driver::diagnostic_name(""), "driver");
+}
+
+TEST(StateWatchdog, StaleWithoutSamples)
+{
+  l1w_driver::StateWatchdog w;
+  EXPECT_FALSE(w.fresh(0.0, 1.0));
+}
+
+TEST(StateWatchdog, FreshWhileSamplesChange)
+{
+  l1w_driver::StateWatchdog w;
+  l1w_driver::StateWatchdog::Sample s{};
+  w.observe(s, 0.0);
+  EXPECT_TRUE(w.fresh(0.5, 1.0));
+  s[4] = 0.01F;
+  w.observe(s, 0.9);
+  EXPECT_TRUE(w.fresh(1.5, 1.0));
+}
+
+TEST(StateWatchdog, StaleWhenTheSampleRepeats)
+{
+  l1w_driver::StateWatchdog w;
+  const l1w_driver::StateWatchdog::Sample s{1.0F};
+  w.observe(s, 0.0);
+  w.observe(s, 0.5);
+  w.observe(s, 0.99);
+  EXPECT_TRUE(w.fresh(0.99, 1.0));
+  w.observe(s, 1.0);
+  EXPECT_FALSE(w.fresh(1.0, 1.0));
+}
+
 TEST(Battery, FractionFromPercent)
 {
   EXPECT_FLOAT_EQ(l1w_driver::battery_fraction(0), 0.0F);

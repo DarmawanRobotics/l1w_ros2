@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <string>
 
 namespace l1w_driver
 {
@@ -44,6 +45,72 @@ inline float to_stick(double v, double full_scale)
   }
   return static_cast<float>(std::clamp(v / full_scale, -1.0, 1.0));
 }
+
+/// Level of the driver's diagnostic status; the values of diagnostic_msgs/DiagnosticStatus.
+enum class DiagLevel : std::uint8_t {kOk = 0, kWarn = 1, kError = 2};
+
+/// ERROR when the link is lost or a fault is active, WARN when control is not held, else OK.
+inline DiagLevel driver_level(bool connected, bool control_held, bool fault_active)
+{
+  if (!connected || fault_active) {
+    return DiagLevel::kError;
+  }
+  return control_held ? DiagLevel::kOk : DiagLevel::kWarn;
+}
+
+/// Summary text for the driver's diagnostic status.
+inline std::string driver_message(bool connected, bool control_held, std::size_t faults)
+{
+  if (!connected) {
+    return "no link to the robot";
+  }
+  if (faults > 0) {
+    return std::to_string(faults) + " fault(s)";
+  }
+  return control_held ? "ok" : "control not held";
+}
+
+/// Name of the driver's diagnostic status, `<ns>/driver`: "/l1w" gives "l1w/driver".
+inline std::string diagnostic_name(const std::string & ns)
+{
+  std::string n = ns;
+  while (!n.empty() && n.front() == '/') {
+    n.erase(n.begin());
+  }
+  while (!n.empty() && n.back() == '/') {
+    n.pop_back();
+  }
+  return n.empty() ? "driver" : n + "/driver";
+}
+
+/// Tells whether the robot still sends state. The SDK gives no packet time (and its own
+/// IsConnected() waits 5 s), so the IMU sample stands for one: a live IMU never repeats exactly.
+class StateWatchdog
+{
+public:
+  using Sample = std::array<float, 10>;  ///< quaternion, gyro, accelerometer
+
+  /// Record the latest sample seen at `now_s` (seconds).
+  void observe(const Sample & sample, double now_s)
+  {
+    if (!seen_ || sample != last_) {
+      last_ = sample;
+      last_change_s_ = now_s;
+      seen_ = true;
+    }
+  }
+
+  /// True when a new sample arrived within `timeout_s` before `now_s`.
+  bool fresh(double now_s, double timeout_s) const
+  {
+    return seen_ && (now_s - last_change_s_) < timeout_s;
+  }
+
+private:
+  Sample last_{};
+  double last_change_s_{0.0};
+  bool seen_{false};
+};
 
 /// Battery charge as a fraction 0..1 from the SDK's percentage; NaN when it is out of 0..100.
 inline float battery_fraction(std::int32_t percent)

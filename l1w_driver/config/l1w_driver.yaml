@@ -21,6 +21,7 @@
     stick_invert_yaw: false      # true if the robot turns the wrong way
     stick_invert_lateral: false  # true if it strafes the wrong way
     cmd_timeout: 0.5      # s, stale cmd_vel -> zero joystick
+    state_timeout: 1.0    # s without new robot state -> link lost: zero command, diagnostics ERROR
 
     # ROLE_SDK commands are ignored until the robot reports function_mode=sdk
     auto_control_right: true    # request CMD_SDK_CONTROL_RIGHT on connect until confirmed
