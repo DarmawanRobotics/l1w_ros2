@@ -8,7 +8,9 @@ namespace pb = l1w_pile_bridge;
 
 TEST(DogState, NamesRoundTrip)
 {
-  for (const auto s : {pb::DogState::kReturning, pb::DogState::kLyingDown, pb::DogState::kUnknown}) {
+  for (const auto s :
+    {pb::DogState::kReturning, pb::DogState::kLyingDown, pb::DogState::kUnknown})
+  {
     EXPECT_EQ(pb::parse_dog_state(pb::to_string(s)), s);
   }
   EXPECT_FALSE(pb::parse_dog_state("sitting").has_value());
