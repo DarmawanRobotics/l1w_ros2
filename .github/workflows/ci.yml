@@ -114,7 +114,12 @@ jobs:
           [[ "$diag" == *"name: l1w/driver"* ]] || fail "no l1w/driver status"
           [[ "$diag" == *"key: connected"*"value: 'false'"* ]] || fail "connected not false"
           [[ "$diag" == *'level: "\x02"'* ]] || fail "level not ERROR"
-          services=$(ros2 service list)
+          # the services come up after the diagnostics: wait for them, bounded
+          for _ in $(seq 1 20); do
+            services=$(ros2 service list)
+            grep -qx /l1w/control_right <<< "$services" && break
+            sleep 0.5
+          done
           grep -qx /l1w/control_right <<< "$services" || fail "no control_right service"
           # dock and undock exist only with charge_state, i.e. with the pile bridge
           if grep -qx /l1w/dock <<< "$services"; then fail "dock without charge_pile_bridge"; fi
