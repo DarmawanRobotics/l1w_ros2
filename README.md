@@ -325,7 +325,7 @@ Dharma. Start `l1w_bringup` yourself, or let Dharma start it: `robot_driver:=l1w
   `VENDOR_SETUP` at this workspace's `install/setup.bash`, written as an absolute path:
   `DHARMA_ROBOT_CONFIG=~/dharma_robots/l1w VENDOR_SETUP=~/l1w_ws/install/setup.bash scripts/setup.sh install service`.
 - DharmaController talks to `dharma_bridge` on the robot. The vendor remote is not needed; keep
-  a hardware e-stop. Its action menu lists the folder's `teleop_udp_node.robot_commands`, e.g.
+  a hardware e-stop. Its action menu lists `commands.robot_commands` of `bridge_node` in the folder's `stack.yaml`, e.g.
   `[stand_up, sit_down, balance_stand_mode, move_mode, lock_mode, slow_speed, normal_speed,
   fast_speed, control_right, emergency_stop]`.
 - The vendor remote can still take control back; **Take control** in DharmaController's action
