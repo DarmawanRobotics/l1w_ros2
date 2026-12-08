@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <future>
 #include <memory>
@@ -174,10 +175,24 @@ private:
     auto slot = slot_;
     connect_thread_ = std::thread(
       [slot, ip, send_port, recv_port] {
-        auto exec = std::make_shared<zsibot::ZsibotExecutor>(
-          zsibot::Role::ROLE_SDK, ip, send_port, recv_port);
-        std::lock_guard<std::mutex> lk(slot->mtx);
-        slot->exec = std::move(exec);
+        // the SDK throws when it cannot open its sockets (e.g. the port is in use): report it
+        // in diagnostics and try again, instead of ending the driver
+        while (!slot->stop) {
+          try {
+            auto exec = std::make_shared<zsibot::ZsibotExecutor>(
+              zsibot::Role::ROLE_SDK, ip, send_port, recv_port);
+            std::lock_guard<std::mutex> lk(slot->mtx);
+            slot->exec = std::move(exec);
+            slot->error.clear();
+            return;
+          } catch (const std::exception & e) {
+            std::lock_guard<std::mutex> lk(slot->mtx);
+            slot->error = e.what();
+          }
+          for (int i = 0; i < 50 && !slot->stop; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          }
+        }
       });
   }
 
@@ -216,6 +231,7 @@ private:
   /// destructor that hangs is given up after 1 s. Everything stays within the contract's 2 s.
   void shutdown_sdk()
   {
+    slot_->stop = true;
     if (sdk_ready()) {
       exec_->SetRemote(kZeroSticks, kNoButtons);
       std::this_thread::sleep_for(std::chrono::milliseconds(100));  // let the send thread flush
@@ -838,6 +854,15 @@ private:
     add_kv(st, "faults", fault_text);
     add_kv(st, "model", model);
     add_kv(st, "firmware", firmware);
+    if (!sdk_ready()) {
+      std::lock_guard<std::mutex> lk(slot_->mtx);
+      if (!slot_->error.empty()) {
+        add_kv(st, "sdk_error", slot_->error);
+        st.message = "SDK: " + slot_->error;
+        RCLCPP_ERROR_THROTTLE(
+          get_logger(), *get_clock(), 30000, "zsibot SDK: %s (retrying)", slot_->error.c_str());
+      }
+    }
     if (pile_enabled_) {
       const bool up = pile_up();
       add_kv(st, "charge_state", charge_state_);
@@ -923,6 +948,8 @@ private:
   {
     std::mutex mtx;
     std::shared_ptr<zsibot::ZsibotExecutor> exec;
+    std::string error;  ///< why the SDK client could not be made (retried every 5 s)
+    std::atomic<bool> stop{false};
   };
   std::shared_ptr<SdkSlot> slot_{std::make_shared<SdkSlot>()};
   std::thread connect_thread_;
