@@ -530,7 +530,10 @@ private:
     bs.voltage = b.volt;
     bs.current = b.current;
     bs.temperature = b.temp;
-    bs.percentage = static_cast<float>(b.power) / 100.0F;
+    bs.percentage = battery_fraction(b.power);  // the SDK reports 0..100
+    // the SDK does not say whether the battery charges; the L1W has no dock
+    bs.power_supply_status = sensor_msgs::msg::BatteryState::POWER_SUPPLY_STATUS_UNKNOWN;
+    bs.power_supply_technology = sensor_msgs::msg::BatteryState::POWER_SUPPLY_TECHNOLOGY_UNKNOWN;
     bs.present = true;
     battery_pub_->publish(bs);
     add_kv(st, "battery_error", std::to_string(b.error));

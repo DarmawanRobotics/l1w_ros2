@@ -7,6 +7,8 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 
 namespace l1w_driver
 {
@@ -41,6 +43,15 @@ inline float to_stick(double v, double full_scale)
     return 0.0F;
   }
   return static_cast<float>(std::clamp(v / full_scale, -1.0, 1.0));
+}
+
+/// Battery charge as a fraction 0..1 from the SDK's percentage; NaN when it is out of 0..100.
+inline float battery_fraction(std::int32_t percent)
+{
+  if (percent < 0 || percent > 100) {
+    return std::numeric_limits<float>::quiet_NaN();
+  }
+  return static_cast<float>(percent) / 100.0F;
 }
 
 /// Row-major 6x6 covariance with `diag` on its diagonal (x, y, z, roll, pitch, yaw).

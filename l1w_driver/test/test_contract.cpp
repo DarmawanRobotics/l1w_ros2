@@ -72,6 +72,15 @@ TEST(VelocityToSticks, SwappedAndInvertedChannels)
   EXPECT_FLOAT_EQ(joy[2], 1.0F);
 }
 
+TEST(Battery, FractionFromPercent)
+{
+  EXPECT_FLOAT_EQ(l1w_driver::battery_fraction(0), 0.0F);
+  EXPECT_FLOAT_EQ(l1w_driver::battery_fraction(57), 0.57F);
+  EXPECT_FLOAT_EQ(l1w_driver::battery_fraction(100), 1.0F);
+  EXPECT_TRUE(std::isnan(l1w_driver::battery_fraction(-1)));
+  EXPECT_TRUE(std::isnan(l1w_driver::battery_fraction(101)));
+}
+
 TEST(OdomCovariance, DiagonalSetAndSymmetric)
 {
   for (const auto & cov : {l1w_driver::odom_pose_covariance(),
