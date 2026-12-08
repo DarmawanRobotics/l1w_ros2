@@ -99,17 +99,25 @@ jobs:
           ros2 launch l1w_driver l1w_driver.launch.py --show-args > /dev/null
           ros2 launch l1w_description description.launch.py --show-args > /dev/null
           ros2 launch l1w_description display.launch.py --show-args > /dev/null
-      - name: Driver starts
+      - name: Driver starts without a robot
         run: |
-          # Without a robot the SDK waits in the driver's constructor ("model is empty, please
-          # wait"): check that the node loads and reads its parameter file, then stop it.
+          # Dharma driver contract: without a robot the driver waits, publishes diagnostics
+          # (connected false, level ERROR) and its services, and exits within 2 s on SIGINT.
           source install/setup.bash
           log=/tmp/l1w_driver.log
-          timeout -s KILL 10 install/l1w_driver/lib/l1w_driver/l1w_driver_node --ros-args \
+          install/l1w_driver/lib/l1w_driver/l1w_driver_node --ros-args -r __ns:=/l1w \
             --params-file install/l1w_driver/share/l1w_driver/config/l1w_driver.yaml \
-            -p robot_ip:=127.0.0.1 > "$log" 2>&1 || true
-          head -5 "$log"
-          if ! grep -q "cmd_vel -> joystick" "$log"; then
-            echo "::error title=Driver starts::$(head -c 2000 "$log" | tr '\n' ' ')"
-            exit 1
-          fi
+            -p robot_ip:=127.0.0.1 > "$log" 2>&1 &
+          pid=$!
+          fail() { echo "::error title=Driver starts::$1 $(head -c 2000 "$log" | tr '\n' ' ')"; exit 1; }
+          diag=$(timeout 20 ros2 topic echo --once /l1w/diagnostics) || fail "no diagnostics"
+          [[ "$diag" == *"name: l1w/driver"* ]] || fail "no l1w/driver status"
+          [[ "$diag" == *"key: connected"*"value: 'false'"* ]] || fail "connected not false"
+          [[ "$diag" == *'level: "\x02"'* ]] || fail "level not ERROR"
+          ros2 service list | grep -qx /l1w/control_right || fail "no control_right service"
+          grep -q "cmd_vel -> joystick" "$log" || fail "parameters not read"
+          start=$(date +%s%N)
+          kill -INT "$pid"
+          for _ in $(seq 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+          kill -0 "$pid" 2>/dev/null && fail "still running 2 s after SIGINT"
+          echo "stopped in $(( ($(date +%s%N) - start) / 1000000 )) ms"

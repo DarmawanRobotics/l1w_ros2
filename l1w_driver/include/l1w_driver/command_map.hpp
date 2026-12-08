@@ -35,12 +35,28 @@ inline const std::unordered_map<std::string, zsibot::CmdCode> & command_map()
     {"enter_entertainment_mode", C::CMD_ENTER_ENTERTAINMENT_MODE},
     {"exit_entertainment_mode", C::CMD_EXIT_ENTERTAINMENT_MODE},
 
+    // control_right: the driver contract's name; sdk_control_right: the same, kept for old clients
+    {"control_right", C::CMD_SDK_CONTROL_RIGHT},
     {"remote_control_right", C::CMD_REMOTE_CONTROL_RIGHT},
     {"sdk_control_right", C::CMD_SDK_CONTROL_RIGHT},
     {"roamerx_control_right", C::CMD_ROAMERX_CONTROL_RIGHT},
     {"general_sdk_control_right", C::CMD_GENERAL_SDK_CONTROL_RIGHT},
   };
   return m;
+}
+
+/// True for the commands that move the control right (accepted without holding control).
+inline bool is_control_right_command(const std::string & name)
+{
+  const std::string suffix = "control_right";
+  return name.size() >= suffix.size() &&
+         name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+/// True for the commands that hand the control right to this driver (ROLE_SDK).
+inline bool takes_sdk_control(const std::string & name)
+{
+  return name == "control_right" || name == "sdk_control_right";
 }
 
 /// Human-readable name of a FunctionMode.
