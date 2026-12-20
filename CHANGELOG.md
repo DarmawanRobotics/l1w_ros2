@@ -10,6 +10,9 @@ The driver follows the Dharma robot driver contract v1.
 
 ### Added
 
+- `l1w_bringup`: `config/MID360_config.json` also has a `Mid360s` section, so an L1W that carries
+  a Livox Mid-360S is found too: the Livox-SDK2 on the Jetson discovers a Mid-360S only from that
+  section (`host_net_info` as a list), and without it `/livox/lidar` stays silent.
 - `l1w_driver`: `control_right` service, the contract's name for taking motion control from the
   vendor remote.
 - `l1w_driver`: `max_vx`, `max_vy`, `max_wz` clamp `cmd_vel` (m/s, rad/s) before the
